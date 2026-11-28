@@ -24,6 +24,26 @@ def build_file_key(upload_type: str, original_filename: str) -> str:
     return f"uploads/{upload_type}/{uuid.uuid4()}{ext}"
 
 
+def _require_public_media_base_url() -> str:
+    """Fail fast -- BEFORE any network/signing call is made -- when
+    self-hosted storage is misconfigured. This must run ahead of the
+    presign call, not after: CI caught this exact regression (2026-11-28)
+    when a refactor moved this check to run only after
+    generate_presigned_read_url() had already executed, so a missing
+    AWS_S3_PUBLIC_MEDIA_BASE_URL surfaced as a confusing
+    botocore.exceptions.NoCredentialsError instead of this clear
+    RuntimeError, in any environment/test that does not also have real (or
+    mocked) AWS credentials available."""
+    public_base = getattr(settings, "AWS_S3_PUBLIC_MEDIA_BASE_URL", "")
+    if not public_base:
+        raise RuntimeError(
+            "AWS_S3_PUBLIC_MEDIA_BASE_URL must be set when AWS_S3_ENDPOINT_URL "
+            "is configured (self-hosted storage) -- there is no way to serve a "
+            "browser-facing URL (read or upload) without it."
+        )
+    return public_base
+
+
 def _rewrite_to_public_media_url(signed_url: str) -> str:
     """Self-hosted deployments only (AWS_S3_ENDPOINT_URL set): a presigned
     URL from _get_client() is signed against the INTERNAL endpoint (e.g.
@@ -31,21 +51,17 @@ def _rewrite_to_public_media_url(signed_url: str) -> str:
     and which gets blocked as mixed content on an HTTPS page regardless.
     gateway/nginx.conf's /media/ location proxies straight through to that
     internal endpoint, explicitly restoring the exact Host header the
-    signature was computed against — so swapping only the host prefix here
+    signature was computed against -- so swapping only the host prefix here
     is safe: path and query string (including the signature) pass through
     byte-for-byte, and the signature still validates server-side no matter
     what public Host the browser actually sent. Shared by both the read
     side (get_cdn_url) and the write side (generate_presigned_upload_url)
-    — BUG-010 was exactly this helper missing from the write side after
-    BUG-009 added it for reads only."""
+    -- BUG-010 was exactly this helper missing from the write side after
+    BUG-009 added it for reads only. Callers must call
+    _require_public_media_base_url() themselves BEFORE signing anything --
+    this function assumes that check already passed."""
     endpoint_url = getattr(settings, "AWS_S3_ENDPOINT_URL", "")
     public_base = getattr(settings, "AWS_S3_PUBLIC_MEDIA_BASE_URL", "")
-    if not public_base:
-        raise RuntimeError(
-            "AWS_S3_PUBLIC_MEDIA_BASE_URL must be set when AWS_S3_ENDPOINT_URL "
-            "is configured (self-hosted storage) — there is no way to serve a "
-            "browser-facing URL (read or upload) without it."
-        )
     return signed_url.replace(endpoint_url.rstrip("/"), public_base.rstrip("/"), 1)
 
 
@@ -68,6 +84,7 @@ def get_cdn_url(file_key: str) -> str:
     sent."""
     endpoint_url = getattr(settings, "AWS_S3_ENDPOINT_URL", "")
     if endpoint_url:
+        _require_public_media_base_url()
         signed_url = generate_presigned_read_url(file_key)
         return _rewrite_to_public_media_url(signed_url)
 
@@ -232,7 +249,7 @@ def delete_file(file_key: str) -> None:
 
 def generate_presigned_upload_url(file_key: str, content_type: str, expires_in: int = None) -> str:
     """BUG-010 (2026-11-28): this docstring used to claim real S3 has no
-    "internal vs. browser-facing" endpoint distinction to work around —
+    "internal vs. browser-facing" endpoint distinction to work around --
     true for real AWS, but self-hosted (SeaweedFS) very much has that
     distinction, same as the read side already handled in get_cdn_url.
     That stale claim is exactly why this function shipped unpatched
@@ -240,11 +257,18 @@ def generate_presigned_upload_url(file_key: str, content_type: str, expires_in: 
     browser upload against self-hosted storage actually failed (mixed
     content: http://seaweedfs:8333 on an HTTPS page). Self-hosted now gets
     the identical host-rewrite treatment as get_cdn_url, via the same
-    shared helper."""
+    shared helper -- and the same fail-fast-before-signing discipline:
+    _require_public_media_base_url() runs before the presign call, not
+    after, so a misconfigured deployment gets a clear RuntimeError instead
+    of a confusing downstream credentials/network error."""
     from botocore.exceptions import ClientError
 
     if expires_in is None:
         expires_in = getattr(settings, "AWS_S3_PRESIGNED_URL_EXPIRY", 3600)
+
+    endpoint_url = getattr(settings, "AWS_S3_ENDPOINT_URL", "")
+    if endpoint_url:
+        _require_public_media_base_url()
 
     client = _get_client()
     try:
@@ -261,7 +285,6 @@ def generate_presigned_upload_url(file_key: str, content_type: str, expires_in: 
         logger.error("Failed to generate presigned URL for key=%s: %s", file_key, exc)
         raise
 
-    endpoint_url = getattr(settings, "AWS_S3_ENDPOINT_URL", "")
     if endpoint_url:
         return _rewrite_to_public_media_url(signed_url)
     return signed_url
