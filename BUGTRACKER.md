@@ -373,4 +373,45 @@ self-hosted-specific assumption is fixed in one function, grep for every
 other function carrying the same assumption in its own docstring before
 declaring the class of bug closed.
 
+## BUG-011 -- Image Upload Blocked By Duplicate CORS Headers On /media/ Proxy
+
+**Symptoms:** After BUG-010's fix deployed, uploading a new question image
+still failed. Browser console: "Access-Control-Allow-Origin header contains
+multiple values 'https://spark.sanjivo.com, https://spark.sanjivo.com', but
+only one is allowed." The PUT request itself returned 200 from the
+server, but the browser rejected the response outright before the upload
+code ever saw it.
+
+**Root Cause:** Confirmed directly via the Network tab's raw response
+headers: SeaweedFS's own S3 gateway sends its own
+Access-Control-Allow-Origin/-Credentials/-Headers/-Methods headers on every
+response. gateway/nginx.conf's server-level add_header directives (the
+$cors_origin block) ADD their own copies on top instead of replacing the
+upstream's -- nginx's add_header never overrides a header the proxied
+upstream already set, it appends to it. The result: two identical
+Access-Control-Allow-Origin values in the same response, which CORS
+explicitly treats as invalid (exactly one value is allowed, even if both
+say the same thing).
+
+This was invisible through both BUG-009 and BUG-010's testing because a
+plain `<img src>` GET -- the only thing exercised so far -- never enforces
+CORS at all; only a real cross-origin PUT/fetch does, and this was the
+first one ever sent through the /media/ proxy.
+
+**Fix:** Added `proxy_hide_header` for all four duplicated headers
+(Access-Control-Allow-Origin, -Credentials, -Headers, -Methods) in the
+`/media/` location of gateway/nginx.conf, stripping SeaweedFS's own
+versions so only this server's single canonical set (already inherited
+from server level, since this location sets no add_header of its own)
+reaches the browser.
+
+**Rule:** A reverse proxy in front of any origin that may set its own CORS
+headers needs `proxy_hide_header` for every CORS header this server also
+sets, not just a correct $cors_origin value -- otherwise "the header is
+technically correct" and "the browser accepts the response" are two
+different claims, and only a real preflight-enforcing request (not a
+passive image/script load) will ever surface the gap. Verify any new
+reverse-proxied location with an actual cross-origin fetch/XHR, not just a
+GET that happens to render.
+
 ---
