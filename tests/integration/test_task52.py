@@ -3,22 +3,39 @@ Task 5.2 — Query optimisation, indexes, PgBouncer tests.
 
 Requires the full stack running:
   docker-compose -f infra/docker-compose.dev.yml up --build -d
-  pip install pytest psycopg2-binary
+  pip install pytest
   pytest tests/integration/test_task52.py -v
 
 Gateway tests use raw sockets (HTTP/1.1 + Connection: close) to work around
 Docker Desktop WSL relay keep-alive issues on Windows.
 
-Database queries connect directly to real AWS RDS over the network, using
-each database's own dedicated per-service credentials (the same dev-only
-values already committed in infra/pgbouncer/userlist.txt and
-docker-compose.dev.yml — not the RDS master user, which this file must
-never embed). PgBouncer is still queried via `docker exec` + its own admin
-console login, since that part is local and unchanged by the RDS migration.
+Database queries run via `docker exec` into PY_EXEC_CONTAINER (an
+already-running Django service container, already on the same Docker
+network, already has psycopg2-binary) against the local `postgres`
+container, using each database's own dedicated per-service credentials
+(the same dev-only values already committed in
+infra/pgbouncer/userlist.txt and docker-compose.dev.yml — not the
+Postgres superuser, which this file must never embed). The test process
+itself never connects to Postgres directly: pgbouncer/postgres publish no
+port to the host in docker-compose.dev.yml (correctly so — nothing but
+nginx is exposed, matching production's own security posture), and the
+bare CI runner is not on the Docker-internal network either way.
+PgBouncer is still queried via `docker exec` + its own admin console
+login, exactly as before.
+
+(Until 2026-11-30 this connected directly from the test process to a real
+AWS RDS instance over the public internet with TLS required. That
+instance was permanently decommissioned when the AWS account was closed;
+production's own database had already moved to a self-hosted Postgres
+container by then — see docker-compose.prod.selfhosted.yml. This file
+was updated to match: same init-db.sql, same per-service isolation
+scheme and credentials, just reached through the Docker network instead
+of the public internet.)
 
 Backup-specific tests (db-backup/backup.sh) were removed 2026-09-12 — that
-container no longer exists; RDS provides its own automated backups
-natively instead. See PRODUCTION_CHECKLIST.md's "Items Added During
+container no longer exists; the self-hosted Postgres this platform now
+runs (both here and in production) is backed up at the filesystem/volume
+level instead. See PRODUCTION_CHECKLIST.md's "Items Added During
 Development" for the full migration record.
 """
 
@@ -27,15 +44,13 @@ import os
 import socket
 import subprocess
 
-import psycopg2
 import pytest
 
 GATEWAY_HOST = os.environ.get("GATEWAY_HOST", "localhost")
 GATEWAY_PORT = int(os.environ.get("GATEWAY_PORT", "80"))
-RDS_HOST = os.environ.get(
-    "RDS_HOST", "spark-primary-db.c5y2w486ef6p.ap-south-2.rds.amazonaws.com"
-)
+DB_HOST = os.environ.get("DB_HOST", "postgres")
 PGBOUNCER_CONTAINER = "infra-pgbouncer-1"
+PY_EXEC_CONTAINER = "infra-auth-service-1"  # any Django service container -- already has psycopg2-binary + is on the same Docker network as postgres
 
 SERVICES = [
     {"name": "auth",         "db": "auth_db",         "user": "auth_db_user",         "password": "auth_dev_password_2024",         "health_path": "/api/auth/health/"},
@@ -97,26 +112,31 @@ def _docker_exec(container, *args, env=None):
 
 
 def _pg_query(sql, dbname="auth_db"):
-    """Run SQL against real RDS over the network, using that database's own
-    dedicated per-service credentials — never the RDS master user, which
-    this file must never embed. Only safe for read-only/introspection use;
+    """Run SQL against the local `postgres` container via `docker exec`
+    into PY_EXEC_CONTAINER (see module docstring for why: no port is
+    published to the host), using that database's own dedicated
+    per-service credentials — never the Postgres superuser, which this
+    file must never embed. Only safe for read-only/introspection use;
     this file never needs write access."""
     svc = _SERVICE_BY_DB[dbname]
-    conn = psycopg2.connect(
-        host=RDS_HOST, port=5432, dbname=dbname,
-        user=svc["user"], password=svc["password"],
-        sslmode="require", connect_timeout=10,
+    script = (
+        "import psycopg2\n"
+        f"conn = psycopg2.connect(host={DB_HOST!r}, port=5432, dbname={dbname!r}, "
+        f"user={svc['user']!r}, password={svc['password']!r}, "
+        "sslmode='disable', connect_timeout=10)\n"
+        "cur = conn.cursor()\n"
+        f"cur.execute({sql!r})\n"
+        "try:\n"
+        "    rows = cur.fetchall()\n"
+        "    print('\\n'.join(' | '.join('' if c is None else str(c) for c in row) for row in rows))\n"
+        "except psycopg2.ProgrammingError:\n"
+        "    pass\n"  # statement had no result set (e.g. a bare SET)
+        "conn.close()\n"
     )
-    try:
-        cur = conn.cursor()
-        cur.execute(sql)
-        try:
-            rows = cur.fetchall()
-            return "\n".join(" | ".join("" if c is None else str(c) for c in row) for row in rows)
-        except psycopg2.ProgrammingError:
-            return ""  # statement had no result set (e.g. a bare SET)
-    finally:
-        conn.close()
+    result = _docker_exec(PY_EXEC_CONTAINER, "python3", "-c", script)
+    if result.returncode != 0:
+        raise RuntimeError(f"_pg_query failed (dbname={dbname!r}, sql={sql!r}): {result.stderr}")
+    return result.stdout.rstrip("\n")
 
 
 def _explain(dbname, sql, force_index=True):
@@ -142,16 +162,11 @@ def _index_exists(dbname, indexname):
 # ── fixtures ──────────────────────────────────────────────────────────────────
 
 @pytest.fixture(scope="session", autouse=True)
-def require_rds():
+def require_db():
     try:
-        conn = psycopg2.connect(
-            host=RDS_HOST, port=5432, dbname="auth_db",
-            user="auth_db_user", password="auth_dev_password_2024",
-            sslmode="require", connect_timeout=10,
-        )
-        conn.close()
+        _pg_query("SELECT 1;", "auth_db")
     except Exception as exc:
-        pytest.skip(f"RDS unreachable at {RDS_HOST} — {exc}")
+        pytest.skip(f"Postgres unreachable at {DB_HOST} — {exc}")
 
 
 @pytest.fixture(scope="session", autouse=True)
@@ -289,15 +304,25 @@ class TestNegative:
 
     def test_wrong_service_credential_rejected(self):
         """A service's own user cannot connect to a different service's database
-        (per-service isolation via REVOKE CONNECT FROM PUBLIC in init-db.sql,
-        replicated identically on RDS)."""
-        with pytest.raises(Exception):
-            conn = psycopg2.connect(
-                host=RDS_HOST, port=5432, dbname="user_db",
-                user="auth_db_user", password="auth_dev_password_2024",
-                sslmode="require", connect_timeout=10,
-            )
-            conn.close()
+        (per-service isolation via REVOKE CONNECT FROM PUBLIC in init-db.sql).
+        Run inside the Docker network (not a direct connect from this test
+        process) so the failure actually comes from Postgres's own
+        authorization rule, not merely from the host being unreachable --
+        pgbouncer/postgres publish no port to the host, so a direct connect
+        here would fail for the wrong reason and prove nothing."""
+        script = (
+            "import psycopg2\n"
+            f"conn = psycopg2.connect(host={DB_HOST!r}, port=5432, dbname='user_db', "
+            "user='auth_db_user', password='auth_dev_password_2024', "
+            "sslmode='disable', connect_timeout=10)\n"
+            "conn.close()\n"
+        )
+        result = _docker_exec(PY_EXEC_CONTAINER, "python3", "-c", script)
+        assert result.returncode != 0, "Expected cross-database connection to be denied"
+        err = result.stderr.lower()
+        assert any(k in err for k in ["permission denied", "password", "fatal"]), (
+            f"Expected auth-denied error, got: {result.stderr}"
+        )
 
 
 # ── Edge: boundary conditions ───────────────────────────────────────────────────
