@@ -115,6 +115,30 @@ services:
       AWS_S3_ENDPOINT_URL: http://seaweedfs:8333
       AWS_S3_CDN_DOMAIN: ""
       AWS_S3_PUBLIC_MEDIA_BASE_URL: https://api.spark.sanjivo.com/media
+      # Task: concurrent-capacity audit (2026-11-30) -- live VPS has only
+      # 4 CPU cores total, shared by all 8 services; verified this service's
+      # own entrypoint.sh default of 3 Uvicorn workers was never tuned up
+      # for real exam-day load. assessment-service is this platform's one
+      # live-exam-traffic service (autosave, activity-logs, submit, results),
+      # so it is the single narrowest point in the whole request path for
+      # concurrent students writing an exam at once -- every other layer
+      # (nginx, pgbouncer, redis, rate limits) already has ample headroom.
+      # Raised 3 -> 6: a deliberately moderate step (not an arbitrary large
+      # jump) given only 4 cores are shared across all 8 services' own
+      # workers plus Celery workers, nginx, postgres, pgbouncer, redis and
+      # clamav on the same box -- verified live (docker stats) this
+      # service's 3-worker baseline used ~362MB total (~120MB/worker) at
+      # near-idle CPU, against 7.6GiB of genuinely available VPS memory, so
+      # 3 more workers (~400MB worst case) is a trivial fraction of existing
+      # headroom and does not require reducing any other service's workers
+      # (idle workers in other services do not hold CPU that needs freeing --
+      # the OS scheduler only ever time-shares CPU among processes actually
+      # busy at a given moment). This is a calculated, evidence-based
+      # interim improvement, not a load-tested final number -- a real load
+      # test (see PRODUCTION_CHECKLIST.md's own standing recommendation)
+      # is still the authoritative word on whether 6 is enough for a given
+      # concurrent-student target; revisit this value once that exists.
+      UVICORN_WORKERS: "6"
     depends_on:
       seaweedfs:
         condition: service_started
