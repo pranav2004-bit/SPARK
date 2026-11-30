@@ -415,3 +415,43 @@ reverse-proxied location with an actual cross-origin fetch/XHR, not just a
 GET that happens to render.
 
 ---
+
+## BUG-012 -- Local Dev Boot / Integration Tests Fail After AWS Account Closure
+
+**Symptoms:** `docker compose -f infra/docker-compose.dev.yml up --build -d`
+fails to bring up any of the 8 Django services (DB connection
+refused/DNS failure), and `pytest tests/integration/test_task51.py
+test_task52.py` fails the same way -- both were still pointing at the AWS
+RDS instance (`spark-primary-db...rds.amazonaws.com`).
+
+**Root Cause:** Production's database had already migrated to a
+self-hosted Postgres container (see PRODUCTION_CHECKLIST.md Section 4 /
+"Items Added During Development"), but dev/CI's `infra/pgbouncer/pgbouncer.ini`
+was never repointed -- it still had all 8 databases hardcoded to the RDS
+hostname. This was harmless while the RDS instance still existed; once the
+AWS account (RDS included) was permanently closed, every dev boot and the
+`test_task51`/`test_task52` integration suite started failing outright.
+
+**Fix:** Reinstated a local `postgres` service in
+`infra/docker-compose.dev.yml` (mirrors production's own self-hosted one,
+no persistent volume -- dev/CI databases are throwaway by design),
+repointed `pgbouncer.ini`'s 8 database entries at it, and disabled
+upstream TLS (the connection never leaves the Docker-internal network).
+`test_task51.py`/`test_task52.py` updated to match -- `test_task52.py`'s
+two call sites that connected to Postgres directly from the test process
+were restructured to go through `docker exec` into a container already on
+the Docker network instead (pgbouncer/postgres publish no port to the
+host, on purpose). Also caught and fixed a second, related bug while here:
+`test_task51.py`'s `max_connections >= 200` assertion was tuned for RDS's
+instance-class auto-scaling and would have failed against any self-hosted
+Postgres (confirmed 100 on the live VPS) -- lowered to a sane `>= 50` floor.
+Full detail in PRODUCTION_CHECKLIST.md's "Items Added During Development".
+
+**Rule:** When a shared dependency (a database, a storage backend, a
+queue) migrates in production, grep dev/CI configs for the same hostname
+too -- `docker-compose.prod.yml`/`.prod.selfhosted.yml` getting fixed
+doesn't mean `docker-compose.dev.yml` and `tests/integration/` did, and
+they can keep working for a long time on the old dependency's leftovers
+before anyone notices, right up until that dependency is actually deleted.
+
+---
