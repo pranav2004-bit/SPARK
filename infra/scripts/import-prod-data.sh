@@ -22,6 +22,13 @@
 
 set -euo pipefail
 
+# Git Bash on Windows (MSYS2) auto-converts Unix-looking path arguments
+# (like "/bin/sh") into broken Windows paths before Docker ever sees them,
+# which makes `docker compose run --entrypoint /bin/sh ...` fail with an
+# "exec: C:/Program ... no such file" error. This has no effect at all on
+# Linux/macOS, so it's safe to always set it.
+export MSYS_NO_PATHCONV=1
+
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 INFRA_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 cd "$INFRA_DIR"
@@ -39,7 +46,15 @@ fi
 
 COMPOSE=(docker compose -f docker-compose.dev.yml)
 BUCKET="spark-app-media-2026"
-WORK_DIR=$(mktemp -d)
+# Deliberately a folder INSIDE the repo (not system /tmp via mktemp): on
+# Windows, Docker Desktop can only bind-mount paths under directories it
+# already has file sharing access to (which the repo's own folder already
+# has, since docker-compose.dev.yml mounts other repo-relative paths just
+# fine) — a Git Bash mktemp path lives outside that and gets silently
+# mounted as empty, which previously caused the media upload step to
+# "succeed" while actually transferring zero files.
+WORK_DIR="${INFRA_DIR}/.import_tmp_$$"
+mkdir -p "$WORK_DIR"
 trap 'rm -rf "$WORK_DIR"' EXIT
 
 echo "=== Extracting archive ==="
