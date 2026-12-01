@@ -558,6 +558,77 @@ Add new items here as you discover them. Format: `- [ ] Description — discover
 
 - [x] `assessment-service` concurrent-capacity audit (2026-11-30, requested directly: "what is the current scalability capability... for concurrent students"): verified every layer in the live request path with real evidence, not estimated. VPS has 4 CPU cores / 15GB RAM total, shared by all 8 services. Found 6 of 7 layers already have ample headroom for hundreds of concurrent students (nginx: ~4096 connection ceiling; PgBouncer->Postgres: 80 pooled real connections, transaction mode; Redis: 1GB cap, single shared instance, trivial real usage; Celery: concurrency=8, background-only, not on the live-request path; rate limiting: generous per-user/per-session/per-IP limits, specifically reasoned around shared-IP exam-hall traffic). The one real, narrow point: assessment-service -- the single service serving all live-exam traffic (autosave, activity-logs, submit, results) -- was still running its entrypoint.sh's plain default of 3 Uvicorn workers, never tuned up for real exam-day load, with no per-service override anywhere (confirmed identical 3-worker default across all 8 services). Verified live before changing anything: `docker stats` showed the existing 3 workers using ~362MB total (~120MB/worker) at near-idle CPU, against 7.6GiB of genuinely available VPS memory (`free -h`) -- so headroom for more workers was confirmed, not assumed. Raised to 6 via a new `UVICORN_WORKERS: "6"` override in `infra/docker-compose.prod.selfhosted.yml`'s `assessment-service` block -- a deliberately moderate increase (not an arbitrary large jump), and additive only: no other service's worker count was reduced to make room, since an idle worker in another service holds no CPU that needs freeing (the OS scheduler only time-shares CPU among processes actually busy at a given moment, verified by this same `docker stats` check showing near-zero CPU on all idle services). This is a calculated, evidence-based interim improvement, not a load-tested final number -- a real concurrent-student load test (already a standing, undone recommendation in this file's own Section 11 / Items list) remains the authoritative word on whether 6 is enough for a specific target headcount; revisit once that exists.
 
+- [x] Removed dev/CI's dependency on AWS RDS (BUG-012 in BUGTRACKER.md),
+  discovered and fixed 2026-11-30 as a direct consequence of the full AWS
+  account closure (RDS, S3, EC2, all permanently deleted). Production's
+  database had already migrated to a self-hosted Postgres container
+  months earlier (Section 4 above), but `infra/pgbouncer/pgbouncer.ini`
+  (used only by local dev and `.github/workflows/integration.yml`, never
+  by production) was never repointed -- harmless while the RDS instance
+  still existed, but every local dev boot and the
+  `tests/integration/test_task51.py`/`test_task52.py` suite would have
+  started failing outright the moment it was deleted.
+
+  Fixed by mirroring production's own architecture rather than inventing
+  a separate dev-only one: added a local `postgres:15-alpine` service to
+  `infra/docker-compose.dev.yml` (same image and `init-db.sql` as
+  `docker-compose.prod.selfhosted.yml`'s own `postgres` service; no named
+  volume, since dev/CI databases are throwaway by design and the
+  integration workflow already runs `docker compose down -v` on every
+  run), wired `pgbouncer`'s `depends_on: postgres: condition:
+  service_healthy`, repointed all 8 of `pgbouncer.ini`'s database entries
+  from the RDS hostname to `postgres`, and disabled upstream TLS (the
+  connection stays entirely inside the Docker-internal network, never the
+  public internet, so there is nothing in transit to encrypt against).
+
+  `test_task51.py` and `test_task52.py` updated to match (`DB_HOST`
+  default changed from the RDS hostname to `postgres`, `sslmode`
+  disabled). `test_task52.py` needed more: its `_pg_query()` helper, the
+  session-level DB-reachability fixture, and
+  `test_wrong_service_credential_rejected` all connected to Postgres
+  *directly from the bare test process*, which only ever worked because
+  RDS was reachable over the public internet -- `docker-compose.dev.yml`'s
+  `pgbouncer`/`postgres` publish no port to the host (intentionally,
+  matching production's own "nothing but nginx exposed" posture), so a
+  direct connect from the test process (and, on CI, the bare GitHub
+  Actions runner) could never reach it. Restructured all three to run via
+  `docker exec` into an already-running Django service container already
+  on the Docker network, mirroring `test_task51.py`'s own already-working
+  pattern exactly -- verified the negative-credential test in particular
+  now actually exercises Postgres's own `REVOKE CONNECT` rule, not merely
+  "the host was unreachable," which is what a direct connect from an
+  unreachable process would have silently degraded into.
+
+  Caught one more real, related bug while here: `test_task51.py`'s
+  `test_max_connections_setting` asserted `max_connections >= 200`, a
+  floor tuned for AWS RDS's instance-class auto-scaling (~1700 on the old
+  `db.m7g.xlarge` instance) that would fail against any self-hosted
+  Postgres -- confirmed 100 on the live VPS during the concurrent-capacity
+  audit entry above. Lowered to a sane `>= 50` floor that still checks the
+  setting is reasonable without assuming a specific backing instance.
+  `tests/integration/requirements.txt`'s now-unused `psycopg2-binary`
+  entry was also dropped (neither test file imports it directly in the
+  test-runner process anymore).
+
+  Verified: both test files parse (`ast.parse`) and
+  `docker-compose.dev.yml` parses as valid YAML. No change to
+  `docker-compose.prod.yml`/`.prod.selfhosted.yml` -- production was
+  already self-hosted and unaffected by the RDS instance's removal. Not a
+  required PR check (`.github/workflows/integration.yml` triggers only on
+  push to `main` and `workflow_dispatch`, confirmed via the workflow's own
+  header comment), so this does not block any pull request merging.
+
+  **Still open:** no live run of the full stack has actually happened yet
+  to prove `test_task51.py`/`test_task52.py` pass against the new local
+  Postgres -- only static syntax/YAML checks so far. Docker is not
+  available in the environment this fix was authored in to self-validate
+  (no daemon on the laptop-bridge side; the cloud sandbox's Docker daemon
+  is blocked from reaching Docker Hub by egress policy, confirmed via a
+  403 on a direct pull attempt). Real validation requires either
+  `workflow_dispatch`-triggering `.github/workflows/integration.yml`
+  manually on this fix's branch before merging, or waiting for it to run
+  automatically after the merge to `main` lands.
+
 ## 15. Content Bank (practice-service)
 
 Status: built behind `CONTENT_BANK_ENABLED` (default off). Not enabled in any environment yet. Enablement is a separate decision (LIVETRACKER4 Phase L).

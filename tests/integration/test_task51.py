@@ -3,28 +3,37 @@ Task 5.1 — Database isolation tests.
 
 Requires the full stack running:
   docker-compose -f infra/docker-compose.dev.yml up --build -d
-  pip install pytest psycopg2-binary
+  pip install pytest
   pytest tests/integration/test_task51.py -v
 
 Gateway tests use raw sockets (HTTP/1.1 + Connection: close) to work around
 Docker Desktop WSL relay keep-alive issues on Windows.
 
-Database is real AWS RDS (spark-primary-db) — this file's whole purpose is
-verifying real per-service credential isolation (wrong passwords rejected,
-cross-database access denied), which requires a genuine network + password
-authentication attempt, not just "can we reach Postgres somehow". Connections
-are made via `docker exec` into an already-running Django service container
-(PY_EXEC_CONTAINER below) — it's already on the same Docker network,
-already has psycopg2-binary installed, and already has a real route to the
-internet, so it stands in for "a real client" making a real TCP+TLS
-connection to RDS, subject to the real per-database GRANT/REVOKE rules
-(see infra/init-db.sql, replicated identically on RDS).
+Database: the local `postgres` container (infra/docker-compose.dev.yml),
+seeded by infra/init-db.sql — this file's whole purpose is verifying real
+per-service credential isolation (wrong passwords rejected, cross-database
+access denied), which requires a genuine network + password authentication
+attempt, not just "can we reach Postgres somehow". Connections are made via
+`docker exec` into an already-running Django service container
+(PY_EXEC_CONTAINER below) — it's already on the same Docker network and
+already has psycopg2-binary installed, so it stands in for "a real client"
+making a real TCP connection to Postgres, subject to the real per-database
+GRANT/REVOKE rules (see infra/init-db.sql).
 
-No RDS master credential is used anywhere in this file, on purpose — every
-test operates as one of the 7 per-service users, which already have
+(Until 2026-11-30 this pointed at a real AWS RDS instance over the public
+internet with TLS required; that instance was permanently decommissioned
+when the AWS account was closed, and production's own database had already
+moved to a self-hosted Postgres container by then — see
+docker-compose.prod.selfhosted.yml. This file was updated to match: same
+init-db.sql, same per-service isolation scheme, just a local container
+instead of a remote one, and sslmode=disable since the connection never
+leaves the Docker-internal network.)
+
+No Postgres superuser credential is used anywhere in this file, on purpose
+— every test operates as one of the 7 per-service users, which already have
 everything they need (their own schema's CREATE privilege covers creating
 *and* dropping their own test tables; SHOW max_connections needs no special
-privilege at all). Never add the master password here.
+privilege at all). Never add the superuser password here.
 """
 import json
 import os
@@ -36,11 +45,9 @@ import pytest
 
 GATEWAY_HOST = os.environ.get("GATEWAY_HOST", "localhost")
 GATEWAY_PORT = int(os.environ.get("GATEWAY_PORT", "80"))
-RDS_HOST = os.environ.get(
-    "RDS_HOST", "spark-primary-db.c5y2w486ef6p.ap-south-2.rds.amazonaws.com"
-)
-RDS_PORT = 5432
-PY_EXEC_CONTAINER = "infra-auth-service-1"  # any Django service container — already has psycopg2-binary + a real route to RDS
+DB_HOST = os.environ.get("DB_HOST", "postgres")
+DB_PORT = 5432
+PY_EXEC_CONTAINER = "infra-auth-service-1"  # any Django service container — already has psycopg2-binary + is on the same Docker network as postgres
 
 # Per-service credentials matching docker-compose.dev.yml / infra/pgbouncer/userlist.txt
 SERVICES = [
@@ -138,24 +145,26 @@ def _docker_exec(container, *args):
 
 def _pg_script(dbname, user, password, body):
     """Run `body` (raw, module-level Python source) inside PY_EXEC_CONTAINER
-    with a ready `conn` — a real psycopg2 connection to RDS over the
-    internet, authenticated with exactly the given user/password, with SSL
-    required (RDS enforces this server-side via rds.force_ssl). A bad
-    password or a cross-database access denial makes the `psycopg2.connect()`
-    call itself raise, so the whole script exits non-zero with the real
-    Postgres error on stderr — check `result.returncode` and `result.stderr`
-    for those cases; `body` never even runs.
+    with a ready `conn` — a real psycopg2 connection to the local `postgres`
+    container, authenticated with exactly the given user/password. SSL is
+    not required: the connection stays entirely inside the Docker-internal
+    network (spark-internal), never the public internet, so there is
+    nothing in transit to encrypt against. A bad password or a
+    cross-database access denial makes the `psycopg2.connect()` call itself
+    raise, so the whole script exits non-zero with the real Postgres error
+    on stderr — check `result.returncode` and `result.stderr` for those
+    cases; `body` never even runs.
     """
     preamble = (
         "import psycopg2\n"
-        f"conn = psycopg2.connect(host={RDS_HOST!r}, port={RDS_PORT}, "
+        f"conn = psycopg2.connect(host={DB_HOST!r}, port={DB_PORT}, "
         f"dbname={dbname!r}, user={user!r}, password={password!r}, "
-        "sslmode='require', connect_timeout=10)\n"
+        "sslmode='disable', connect_timeout=10)\n"
     )
     return _docker_exec(PY_EXEC_CONTAINER, "python3", "-c", preamble + body)
 
 
-def _is_rds_up():
+def _is_db_up():
     svc = SERVICES[0]
     result = _pg_script(svc["db"], svc["user"], svc["password"], "conn.close()\n")
     return result.returncode == 0
@@ -174,9 +183,9 @@ def _is_gateway_up():
 
 
 @pytest.fixture(scope="session", autouse=True)
-def require_rds():
-    if not _is_rds_up():
-        pytest.skip(f"RDS not reachable at {RDS_HOST} — start the stack first")
+def require_db():
+    if not _is_db_up():
+        pytest.skip(f"Postgres not reachable at {DB_HOST} — start the stack first")
 
 
 @pytest.fixture(scope="session", autouse=True)
@@ -311,11 +320,12 @@ class TestEdge:
     def test_max_connections_setting(self):
         """SHOW max_connections needs no special privilege — any authenticated
         user can read it, so this uses an ordinary per-service credential,
-        never the RDS master user. RDS auto-tunes this based on instance
-        class (currently ~1700 for db.m7g.xlarge) rather than a fixed value
-        a local Postgres command-line flag used to set, so this checks for
-        a sane floor rather than pinning an exact number that would break
-        every time the instance is resized."""
+        never the Postgres superuser. Self-hosted Postgres (both this local
+        dev/CI container and production's own, confirmed 100 on the live VPS)
+        uses a fixed value, not an auto-tuned-by-instance-class value the
+        way AWS RDS did — so this checks for a sane floor rather than pinning
+        an exact number, tolerating future tuning in either direction
+        without the test becoming a maintenance burden."""
         svc = SERVICES[0]
         result = _pg_script(svc["db"], svc["user"], svc["password"], (
             "cur = conn.cursor()\n"
@@ -325,7 +335,7 @@ class TestEdge:
         ))
         assert result.returncode == 0, result.stderr
         val = int(result.stdout.strip())
-        assert val >= 200, f"Expected max_connections >= 200, got {val}"
+        assert val >= 50, f"Expected max_connections >= 50, got {val}"
 
 
 # ── Regression: all health endpoints return db: ok ────────────────────────────

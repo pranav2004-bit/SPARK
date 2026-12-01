@@ -18,11 +18,13 @@ services:
 
   # ── Infrastructure ───────────────────────────────────────────────────────────
 
-  # Local postgres/init-db.sql removed 2026-09-12 — database now points at
-  # real AWS RDS (instance spark-primary-db), used for local dev too, not
-  # just production, matching the same "prove it for real" approach already
-  # taken for media storage (S3). See PRODUCTION_CHECKLIST.md's "Items Added
-  # During Development" for the full migration record.
+  # Local postgres/init-db.sql removed 2026-09-12 in favor of real AWS RDS,
+  # then reinstated 2026-11-30 (see the `postgres:` service below) when the
+  # AWS account, RDS included, was permanently closed. Dev/CI now exercises
+  # the same self-hosted Postgres architecture production itself runs (see
+  # docker-compose.prod.selfhosted.yml), not a remote dependency. See
+  # PRODUCTION_CHECKLIST.md's "Items Added During Development" for the full
+  # migration record.
 
   redis:
     image: redis:7-alpine
@@ -49,6 +51,34 @@ services:
     networks:
       - spark-internal
 
+  # Local Postgres for dev/CI -- added 2026-11-30 when the AWS RDS instance
+  # this environment used to point at was permanently decommissioned (full
+  # account closure). Mirrors production's own self-hosted postgres service
+  # (docker-compose.prod.selfhosted.yml) and reuses the same init-db.sql, so
+  # dev/CI get the identical 8-database / 8-user / per-service REVOKE CONNECT
+  # isolation scheme production already runs, instead of a remote dependency.
+  # No named/persistent volume: dev and CI databases are meant to be
+  # throwaway and reset on every `docker compose down -v` or fresh CI run --
+  # a persistent volume here would be over-engineering for ephemeral
+  # infrastructure that holds no real data.
+  postgres:
+    image: postgres:15-alpine
+    restart: always
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: dev_password
+      POSTGRES_DB: postgres
+    volumes:
+      - ./init-db.sql:/docker-entrypoint-initdb.d/init-db.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+    networks:
+      - spark-internal
+
   pgbouncer:
     image: edoburu/pgbouncer:latest
     restart: always
@@ -57,6 +87,9 @@ services:
     environment:
       DB_HOST: postgres
       DB_PORT: "5432"
+    depends_on:
+      postgres:
+        condition: service_healthy
     volumes:
       - ./pgbouncer/pgbouncer.ini:/etc/pgbouncer/pgbouncer.ini:ro
       - ./pgbouncer/userlist.txt:/etc/pgbouncer/userlist.txt:ro
@@ -595,20 +628,19 @@ services:
   # it — added in whichever later phase actually needs a roster/department
   # lookup, not speculatively now).
   #
-  # TEMPORARY, essay-service-only dev database (2026-09-19): essay_db/
-  # essay_db_user do not exist yet on the real RDS instance, and creating
-  # them there is a live-shared-infra action deferred to whoever owns that
-  # instance, not done unprompted mid-development. Rather than block all
-  # 21 phases of local development/testing on that step, essay-service
+  # TEMPORARY, essay-service-only dev database (originally 2026-09-19,
+  # still true after the 2026-11-30 AWS/RDS removal): essay-service
   # (only this service — nothing else) points directly at a dedicated
-  # local-only Postgres container below instead of pgbouncer. This does
-  # NOT touch pgbouncer.ini/userlist.txt's already-written essay_db entry
-  # (still pointed at real RDS, ready and unused) and does NOT affect any
-  # of the other 7 services, which still go through pgbouncer to RDS
-  # exactly as before. Before this service goes anywhere near production,
-  # DB_HOST/DB_PORT below get switched back to pgbouncer, the real
-  # essay_db/essay_db_user get created on RDS, and one more live-boot
-  # test runs through the real pool — see LIVETRACKER3_V1.md Phase 1 notes.
+  # local-only Postgres container below instead of pgbouncer. This is now
+  # purely a historical/organizational split, not an AWS-related one —
+  # the shared `postgres` container above (via pgbouncer.ini's essay_db
+  # entry) is just as capable of serving essay_db today, since both are
+  # local Postgres instances seeded the same way. This does NOT affect
+  # any of the other 7 services, which go through pgbouncer to the shared
+  # `postgres` container exactly as before. Folding essay-service onto the
+  # shared pool (DB_HOST/DB_PORT below switched to pgbouncer) remains a
+  # reasonable future cleanup, not an AWS-driven requirement — see
+  # LIVETRACKER3_V1.md Phase 1 notes.
   essay-postgres:
     image: postgres:15-alpine
     restart: always
@@ -819,17 +851,21 @@ services:
       - spark-internal
 
   # Local db-backup (cron pg_dump of the local postgres container) removed
-  # 2026-09-12 — real AWS RDS provides its own automated backups natively
-  # (14-day retention, configured directly on the instance), which now
-  # protect the real data instead. See PRODUCTION_CHECKLIST.md's "Items
-  # Added During Development" for the full migration record.
+  # 2026-09-12 in favor of AWS RDS's own native automated backups; RDS was
+  # permanently decommissioned 2026-11-30 along with the rest of the AWS
+  # account. Dev/CI's `postgres` container (reinstated above) is throwaway
+  # infra reset on every run, so it needs no backup strategy of its own;
+  # production's own self-hosted Postgres backup approach is tracked
+  # separately in PRODUCTION_CHECKLIST.md's "Items Added During
+  # Development".
 
 volumes:
   redis_data:
   frontend_next_cache:
   clamav_data:
   # Temporary local-only essay_db data (see essay-postgres service comment
-  # above) — dropped once essay-service switches to the real RDS instance.
+  # above) — dropped if/when essay-service folds onto the shared
+  # `postgres` container instead of its own dedicated one.
   essay_postgres_data:
 
 networks:
