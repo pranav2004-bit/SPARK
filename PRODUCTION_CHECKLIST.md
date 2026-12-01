@@ -618,16 +618,23 @@ Add new items here as you discover them. Format: `- [ ] Description — discover
   push to `main` and `workflow_dispatch`, confirmed via the workflow's own
   header comment), so this does not block any pull request merging.
 
-  **Still open:** no live run of the full stack has actually happened yet
-  to prove `test_task51.py`/`test_task52.py` pass against the new local
-  Postgres -- only static syntax/YAML checks so far. Docker is not
-  available in the environment this fix was authored in to self-validate
-  (no daemon on the laptop-bridge side; the cloud sandbox's Docker daemon
-  is blocked from reaching Docker Hub by egress policy, confirmed via a
-  403 on a direct pull attempt). Real validation requires either
-  `workflow_dispatch`-triggering `.github/workflows/integration.yml`
-  manually on this fix's branch before merging, or waiting for it to run
-  automatically after the merge to `main` lands.
+  **Validated for real** (not just static checks): merged via PR #54
+  (commit `b884d7f`), which triggered `.github/workflows/integration.yml`
+  automatically (push to `main`). Integration run #59 succeeded end to
+  end -- full stack (all 8 services + the new local Postgres + pgbouncer
+  + Redis + ClamAV) built and came up in 2m 38s, the gateway became
+  healthy in 10s (no retries needed), and `pytest tests/integration/ -v`
+  reported `106 passed in 10.96s` -- zero failed, zero skipped. Notably
+  includes `TestNegative::test_wrong_service_credential_rejected` and
+  `TestEdge::test_max_connections_setting` (the two most-restructured/
+  most-at-risk tests from this fix) both passing for real, which rules
+  out the one real risk this entry flagged earlier: tests silently
+  skipping (via the `require_db`/`require_rds` autouse fixture) rather
+  than actually connecting and running. Also notable: every Integration
+  run on `main` for the several days before this one (back through
+  Nov 28) had been failing -- this is the first green run in that window,
+  consistent with dev/CI's stale RDS pointer having been broken even
+  before the AWS account's actual closure.
 
 ## 15. Content Bank (practice-service)
 
