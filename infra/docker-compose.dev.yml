@@ -102,12 +102,42 @@ services:
     networks:
       - spark-internal
 
-  # MinIO/minio-init removed 2026-09-10 — media storage now points at real
-  # AWS S3 (bucket spark-app-media-2026), used for local dev too, not just
-  # production, so the actual integration is proven rather than only
-  # simulated against MinIO's S3-compatible-but-not-identical behavior. See
-  # PRODUCTION_CHECKLIST.md's "Items Added During Development" for the full
-  # migration record.
+  # Local SeaweedFS for dev/CI -- added 2026-12-01 ahead of the AWS
+  # account's planned closure. Mirrors production's own self-hosted
+  # media storage (docker-compose.prod.selfhosted.yml's seaweedfs /
+  # seaweedfs-init services and infra/seaweedfs/s3-config.json) exactly,
+  # so dev/CI exercises the same real self-hosted storage path
+  # production runs, instead of a remote AWS S3 dependency. No named/
+  # persistent volume: dev/CI media is throwaway by design (same
+  # reasoning as the local `postgres` service above), so SeaweedFS writes
+  # to its own container filesystem layer, discarded on `docker compose
+  # down` the same way a named volume would be on `down -v`.
+  seaweedfs:
+    image: chrislusf/seaweedfs:latest
+    restart: always
+    command: ["server", "-s3", "-dir=/data", "-ip.bind=0.0.0.0", "-s3.config=/etc/seaweedfs/s3-config.json"]
+    volumes:
+      - ./seaweedfs/s3-config.json:/etc/seaweedfs/s3-config.json:ro
+    networks:
+      - spark-internal
+
+  seaweedfs-init:
+    image: amazon/aws-cli:latest
+    restart: "no"
+    depends_on:
+      - seaweedfs
+    environment:
+      AWS_ACCESS_KEY_ID: spark_media_access_key
+      AWS_SECRET_ACCESS_KEY: spark_media_secret_key_dev_2024
+      AWS_DEFAULT_REGION: us-east-1
+    entrypoint: >
+      /bin/sh -c "
+      until aws --endpoint-url http://seaweedfs:8333 s3 ls >/dev/null 2>&1; do echo 'waiting for seaweedfs...'; sleep 2; done &&
+      (aws --endpoint-url http://seaweedfs:8333 s3 mb s3://spark-app-media-2026 || true) &&
+      echo 'Bucket ready.'
+      "
+    networks:
+      - spark-internal
 
   clamav:
     # clamav/clamav:stable (Alpine-based) publishes amd64 only. Debian-based
@@ -303,11 +333,13 @@ services:
       DB_NAME: resource_db
       DB_USER: resource_db_user
       DB_PASSWORD: resource_dev_password_2024
-      AWS_ACCESS_KEY_ID: ${AWS_ACCESS_KEY_ID}
-      AWS_SECRET_ACCESS_KEY: ${AWS_SECRET_ACCESS_KEY}
-      AWS_DEFAULT_REGION: ap-south-2
+      AWS_ACCESS_KEY_ID: spark_media_access_key
+      AWS_SECRET_ACCESS_KEY: spark_media_secret_key_dev_2024
+      AWS_DEFAULT_REGION: us-east-1
       AWS_STORAGE_BUCKET_NAME: spark-app-media-2026
-      AWS_S3_CDN_DOMAIN: spark-app-media-2026.s3.ap-south-2.amazonaws.com
+      AWS_S3_ENDPOINT_URL: http://seaweedfs:8333
+      AWS_S3_CDN_DOMAIN: ""
+      AWS_S3_PUBLIC_MEDIA_BASE_URL: http://localhost/media
       CLAMAV_HOST: clamav
       CLAMAV_PORT: "3310"
     depends_on:
@@ -315,6 +347,8 @@ services:
         condition: service_healthy
       redis:
         condition: service_healthy
+      seaweedfs:
+        condition: service_started
     healthcheck:
       test: ["CMD", "python", "-c",
         "import urllib.request; urllib.request.urlopen('http://localhost:8000/api/resources/health/', timeout=5)"]
@@ -336,11 +370,13 @@ services:
       DB_NAME: resource_db
       DB_USER: resource_db_user
       DB_PASSWORD: resource_dev_password_2024
-      AWS_ACCESS_KEY_ID: ${AWS_ACCESS_KEY_ID}
-      AWS_SECRET_ACCESS_KEY: ${AWS_SECRET_ACCESS_KEY}
-      AWS_DEFAULT_REGION: ap-south-2
+      AWS_ACCESS_KEY_ID: spark_media_access_key
+      AWS_SECRET_ACCESS_KEY: spark_media_secret_key_dev_2024
+      AWS_DEFAULT_REGION: us-east-1
       AWS_STORAGE_BUCKET_NAME: spark-app-media-2026
-      AWS_S3_CDN_DOMAIN: spark-app-media-2026.s3.ap-south-2.amazonaws.com
+      AWS_S3_ENDPOINT_URL: http://seaweedfs:8333
+      AWS_S3_CDN_DOMAIN: ""
+      AWS_S3_PUBLIC_MEDIA_BASE_URL: http://localhost/media
       CLAMAV_HOST: clamav
       CLAMAV_PORT: "3310"
     entrypoint: ["celery", "-A", "core", "worker", "--loglevel=info", "--concurrency=2", "-Q", "resource-service"]
@@ -349,6 +385,8 @@ services:
         condition: service_healthy
       redis:
         condition: service_healthy
+      seaweedfs:
+        condition: service_started
       # NOT service_healthy — the worker also runs unrelated tasks (e.g.
       # async_delete_file) that must keep working even if ClamAV is slow to
       # come up (first-boot virus-DB download) or briefly unavailable. The
@@ -371,11 +409,13 @@ services:
       DB_NAME: practice_db
       DB_USER: practice_db_user
       DB_PASSWORD: practice_dev_password_2024
-      AWS_ACCESS_KEY_ID: ${AWS_ACCESS_KEY_ID}
-      AWS_SECRET_ACCESS_KEY: ${AWS_SECRET_ACCESS_KEY}
-      AWS_DEFAULT_REGION: ap-south-2
+      AWS_ACCESS_KEY_ID: spark_media_access_key
+      AWS_SECRET_ACCESS_KEY: spark_media_secret_key_dev_2024
+      AWS_DEFAULT_REGION: us-east-1
       AWS_STORAGE_BUCKET_NAME: spark-app-media-2026
-      AWS_S3_CDN_DOMAIN: spark-app-media-2026.s3.ap-south-2.amazonaws.com
+      AWS_S3_ENDPOINT_URL: http://seaweedfs:8333
+      AWS_S3_CDN_DOMAIN: ""
+      AWS_S3_PUBLIC_MEDIA_BASE_URL: http://localhost/media
       CLAMAV_HOST: clamav
       CLAMAV_PORT: "3310"
     depends_on:
@@ -383,6 +423,8 @@ services:
         condition: service_healthy
       redis:
         condition: service_healthy
+      seaweedfs:
+        condition: service_started
       # NOT service_healthy — scanning happens synchronously in this
       # service's own API process (no worker to isolate it from), but this
       # service must still be able to start and serve non-image-upload
@@ -544,11 +586,13 @@ services:
       DB_NAME: assessment_db
       DB_USER: assessment_db_user
       DB_PASSWORD: assessment_dev_password_2024
-      AWS_ACCESS_KEY_ID: ${AWS_ACCESS_KEY_ID}
-      AWS_SECRET_ACCESS_KEY: ${AWS_SECRET_ACCESS_KEY}
-      AWS_DEFAULT_REGION: ap-south-2
+      AWS_ACCESS_KEY_ID: spark_media_access_key
+      AWS_SECRET_ACCESS_KEY: spark_media_secret_key_dev_2024
+      AWS_DEFAULT_REGION: us-east-1
       AWS_STORAGE_BUCKET_NAME: spark-app-media-2026
-      AWS_S3_CDN_DOMAIN: spark-app-media-2026.s3.ap-south-2.amazonaws.com
+      AWS_S3_ENDPOINT_URL: http://seaweedfs:8333
+      AWS_S3_CDN_DOMAIN: ""
+      AWS_S3_PUBLIC_MEDIA_BASE_URL: http://localhost/media
       CLAMAV_HOST: clamav
       CLAMAV_PORT: "3310"
       USER_SERVICE_URL: http://user-service:8000   # roster snapshot, Task 3.1 — internal Docker network, bypasses nginx
@@ -557,6 +601,8 @@ services:
         condition: service_healthy
       redis:
         condition: service_healthy
+      seaweedfs:
+        condition: service_started
       # NOT service_healthy — scanning happens synchronously in this
       # service's own API process (no worker to isolate it from), but this
       # service must still be able to start and serve non-image-upload
