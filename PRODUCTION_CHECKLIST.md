@@ -847,3 +847,25 @@ Status: built behind `CONTENT_BANK_ENABLED` (default off). Not enabled in any en
   **No backend/CORS change was needed or made.** `gateway/nginx.conf`'s `$cors_origin` map (see BUG-007) matches on domain name, not hosting account, and the domain names themselves didn't change — confirmed by reading the file, not assumed. `ALLOWED_HOSTS`/CORS on each of the 7 Django services come from env vars already set on EC2, not hardcoded to any Vercel-specific URL — confirmed by reading `core/settings.py` in each service.
 
   **Verification:** confirmed live end-to-end on the real domain (`spark.sanjivo.com`, not just the `.vercel.app` preview) — login and API calls work. After that: domain removed from account 1's project, the two `_vercel` TXT records deleted from Hostinger, and account 1's project itself deleted. Nothing currently depends on account 1.
+
+## 17. Local Dev Data Sync — Real Production Data into Local Dev Stack
+
+Added `infra/scripts/export-prod-data.sh` (run on the VPS) and `infra/scripts/import-prod-data.sh` (run on the laptop) so the local dev stack (`docker-compose.dev.yml`) can be refreshed with the exact current production data — all 8 Postgres databases plus the full SeaweedFS media bucket — on demand, for realistic local testing before recommending/making changes.
+
+**Why this wasn't a one-liner:** essay_db is NOT symmetric between environments. In production, `essay-service` reads/writes essay_db on the same shared `postgres` container as the other 7 databases (confirmed via `infra/init-db.sql`, which creates `essay_db` + `essay_db_user` there alongside the rest — there is no separate `essay-postgres` service in `docker-compose.prod.yml`/`docker-compose.prod.selfhosted.yml`). In local dev, essay_db runs on its own dedicated `essay-postgres` container with its own volume. `export-prod-data.sh` dumps essay_db from the shared `postgres` host (matching prod's real layout); `import-prod-data.sh` restores it to the separate `essay-postgres` host (matching dev's real layout). Verified by reading both compose files and `init-db.sql` directly, not assumed.
+
+**Finding surfaced in the process (not fixed here — flagged for a separate decision):** `infra/scripts/backup.sh`, the actual production backup script, only backs up 7 databases — its `DB_NAMES` array excludes `essay_db` entirely. Since essay_db lives on the same shared `postgres` container production backups already cover, this means **production backups currently do not include essay submissions/grading data at all.** Worth a deliberate fix (add essay_db to backup.sh's arrays with its own password env var), separate from this local-sync work.
+
+**Credentials used:** the SeaweedFS media credentials (`spark_media_access_key` / `spark_media_secret_key_dev_2024`) are the same literal values in both environments — confirmed already true via the single shared `infra/seaweedfs/s3-config.json` file both compose files mount. Postgres per-service users/passwords are read from each container's own already-configured environment (the scripts never hardcode or transmit a VPS-only secret).
+
+**Usage:**
+```
+# On the VPS, from infra/:
+./scripts/export-prod-data.sh
+# -> /root/prod_data_export_<timestamp>.tar.gz
+
+# scp that file to the laptop, then from infra/ there:
+./scripts/import-prod-data.sh /path/to/prod_data_export_<timestamp>.tar.gz
+```
+
+Both scripts are read-only against the source they're exporting from (pg_dump snapshot + S3 read-only sync) — safe to run against the live VPS stack anytime. The import side is destructive to local dev only (overwrites local throwaway data by design), and asks for an explicit `y` confirmation before touching anything.
