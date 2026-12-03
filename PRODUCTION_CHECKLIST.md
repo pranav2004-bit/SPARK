@@ -869,3 +869,21 @@ Added `infra/scripts/export-prod-data.sh` (run on the VPS) and `infra/scripts/im
 ```
 
 Both scripts are read-only against the source they're exporting from (pg_dump snapshot + S3 read-only sync) — safe to run against the live VPS stack anytime. The import side is destructive to local dev only (overwrites local throwaway data by design), and asks for an explicit `y` confirmation before touching anything.
+
+## 18. Production Database Backups — Actually Scheduled (Previously Never Ran)
+
+**Finding:** `infra/scripts/backup.sh` existed in the repo and was correctly written, but had never actually run on the VPS — confirmed via `ls /backups/daily /backups/monthly` (neither directory existed) and `crontab -l` (empty). No cron entry, no compose-level scheduled service, nothing invoking it. It was dead code. On top of that, the script's hardcoded `DB_NAMES` array excluded `essay_db` entirely — so even if it had been running, essay submissions/grading data would never have been backed up.
+
+**Root-cause fix, not a patch:** rather than just adding `essay_db` to the hardcoded list (which would leave the exact same class of bug waiting for the next new database), `backup.sh` was rewritten to auto-discover every database on the shared `postgres` container at runtime (`SELECT datname FROM pg_database ...`), the same query already proven in `export-prod-data.sh`. Any current or future database is covered automatically — no script change needed when a 9th database is added later.
+
+Also changed the connection method: the old version connected directly over TCP as each per-service DB user, which requires `pg_dump` installed on the host with a network route to the postgres container's port — not published to the host in this stack. The new version shells out to `docker compose exec postgres pg_dump ...` instead (same proven pattern as `export-prod-data.sh`), needing nothing beyond docker/docker compose, which the VPS already has.
+
+**Added:**
+- `infra/scripts/install-backup-cron.sh` — one-time, idempotent setup that installs a root crontab entry running `backup.sh` daily at 02:15 UTC, logging to `/var/log/spark-backup.log`. Optionally accepts an email address to set cron's `MAILTO` (only actually delivers if the VPS has a working local mail transfer agent already — not verified either way, so don't rely on it alone).
+- `infra/scripts/check-backup-health.sh` — run anytime for an instant go/no-go: checks `/backups/LAST_RUN_STATUS` and flags unhealthy if the last run failed, or if no successful run happened within the last 36 hours (catches both "it failed" and "cron silently stopped running it" cases).
+
+**What this does NOT cover (separate, later work, not blocking this fix):**
+- Media files (SeaweedFS) have no backup mechanism — this change is database-only.
+- These backups live on the VPS's own disk. They survive container crashes/restarts (independent of container lifecycle), but not a full VPS/disk failure — a copy off the VPS entirely (e.g., downloaded periodically, same idea as `migration_dumps`) would be needed for that, not implemented here.
+
+**Verification required before considering this done:** run `install-backup-cron.sh` once on the VPS, then run `backup.sh` manually immediately after to confirm a real successful run (don't just trust that cron will eventually fire) — see the install script's own closing output for the exact command.
