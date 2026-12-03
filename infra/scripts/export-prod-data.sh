@@ -9,9 +9,14 @@
 # Usage (from the infra/ directory on the VPS):
 #   ./scripts/export-prod-data.sh
 #
-# Output: /root/prod_data_export_<timestamp>/  (+ a .tar.gz of the same)
+# Output: /root/prod_data_export_<timestamp>.tar.gz
 #   db/<dbname>.dump   — one pg_dump -Fc (custom format) per database
 #   media/             — full recursive copy of the media bucket's objects
+#
+# The uncompressed working folder is deleted right after tarring (keeping
+# both doubles disk use for nothing), and only the last 3 export
+# tarballs are kept — older ones are auto-deleted each run. Without this,
+# every run would leave a new multi-hundred-MB file behind forever.
 #
 # Safe to run anytime against the live stack:
 #   - pg_dump takes an internally consistent snapshot; it does not block
@@ -78,6 +83,22 @@ echo ""
 echo "=== Packaging tarball ==="
 tar -czf "${EXPORT_DIR}.tar.gz" -C "$(dirname "$EXPORT_DIR")" "$(basename "$EXPORT_DIR")"
 du -sh "${EXPORT_DIR}.tar.gz"
+
+# The uncompressed folder is redundant once it's tarred — keeping both
+# doubles the disk cost of every single run for no reason.
+rm -rf "${EXPORT_DIR}"
+
+# Retention: without this, every run leaves a new tarball on disk forever
+# with nothing ever cleaning up the old ones (unlike backup.sh, which
+# already has a proper retention policy). Keep only the last 3.
+KEEP=3
+echo ""
+echo "=== Retention: keeping the last ${KEEP} export tarballs ==="
+# shellcheck disable=SC2012
+ls -1t /root/prod_data_export_*.tar.gz 2>/dev/null | tail -n +$((KEEP + 1)) | while read -r old_file; do
+  echo "  -> removing old export: ${old_file}"
+  rm -f "${old_file}"
+done
 
 echo ""
 echo "DONE. Download this single file to your laptop, then run"
