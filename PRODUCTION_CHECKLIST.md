@@ -887,3 +887,126 @@ Also changed the connection method: the old version connected directly over TCP 
 - These backups live on the VPS's own disk. They survive container crashes/restarts (independent of container lifecycle), but not a full VPS/disk failure — a copy off the VPS entirely (e.g., downloaded periodically, same idea as `migration_dumps`) would be needed for that, not implemented here.
 
 **Verification required before considering this done:** run `install-backup-cron.sh` once on the VPS, then run `backup.sh` manually immediately after to confirm a real successful run (don't just trust that cron will eventually fire) — see the install script's own closing output for the exact command.
+
+## 19. Portainer — Container Operations Dashboard (Monitoring + Controls)
+
+**What was added:** Portainer CE (pinned `2.45.3`), deployed via its own
+`infra/portainer/docker-compose.yml`, installed with the one-time
+`infra/scripts/install-portainer.sh`, serving a **real Let's Encrypt
+certificate** (not Portainer's self-signed default) directly on port
+`9443`, and an automated CI check (`infra-validate` job in
+`.github/workflows/ci.yml`) that validates every compose file, the
+install script, and `gateway/nginx.conf` on every PR that touches
+`infra/` or `gateway/`.
+
+**Deliberately kept outside the SPARK application's own circle:**
+Portainer is not listed in `docker-compose.prod.yml` or
+`docker-compose.prod.selfhosted.yml`, and does not join SPARK's
+application network (`spark-internal`) at all. It only talks to Docker
+via the mounted `/var/run/docker.sock` — never over the network to any
+SPARK container. This means:
+- Starting/stopping/updating the SPARK app stack never touches Portainer.
+- Portainer crashing, restarting, or being upgraded never touches SPARK.
+- It is isolated from SPARK at the **container/process level** (a SPARK
+  container crashing, hanging, or being redeployed has no effect on it).
+- It is **not** isolated at the **machine level** — it shares the same VPS,
+  same Docker engine, same disk and CPU/RAM pool as SPARK. If the VPS itself
+  goes down (disk failure, host outage), Portainer goes down with it. True
+  machine-level independence would require a second, separate server — not
+  implemented here; judged not worth the added cost/complexity given how
+  rare whole-VPS failures are, versus the common failure modes (container
+  crash, bad deploy, resource spike) Portainer already covers well.
+
+**Covers (of the 6 original requirements):**
+1. Container healthy status — yes, built in.
+2. Container age/uptime — yes, built in.
+3. Unhealthy status / red alerts — yes, built in.
+4. Stale-image alerts — **no**, not a Portainer concept; deferred to a
+   separate, small custom add-on (not built yet, by explicit decision).
+5. Daily/monthly backup success/failure status — **no**, Portainer has no
+   knowledge of `backup.sh`'s manifests; same deferred custom add-on as #4.
+6. Restart/stop/start/update controls from the panel — yes, built in,
+   gated behind Portainer's own login (username/password set on first run).
+
+**How real TLS was done, and a path that was rejected along the way:**
+An nginx-reverse-proxy design was drafted first (terminate TLS at nginx,
+proxy internally to Portainer over a shared Docker network) — the same
+pattern every other SPARK service already uses. It was rejected before
+being committed: it would have required nginx to depend on an externally
+-created network (`portainer_net`), which means if Portainer's stack
+wasn't already running, nginx itself — and therefore the **entire SPARK
+app**, since nginx is the single entry point for everything — would fail
+to start. Trading SPARK's own startup reliability for Portainer's
+convenience was the wrong call, so instead:
+- Portainer serves HTTPS **directly** on its own port `9443`, using a
+  **standalone** Let's Encrypt certificate issued just for
+  `portainer.spark.sanjivo.com` (mounted read-only from the host's
+  existing `/etc/letsencrypt`), via Portainer's own `--sslcert`/
+  `--sslkey` flags.
+- `gateway/nginx.conf` only gained one small, safe addition: this
+  hostname was added to the existing HTTP(80) `server_name` list so
+  nginx keeps answering the Let's Encrypt HTTP-01 challenge for it (nginx
+  already owns port 80 on this VPS for every hostname) — no new server
+  block, no new network, no dependency either direction between the two
+  stacks' startup.
+- This keeps the certificate for the main site (`api.spark.sanjivo.com` /
+  `spark.sanjivo.com`) completely untouched and un-reissued — a dedicated,
+  separate certificate for Portainer, zero shared blast radius.
+- `certbot`'s own `--deploy-hook "docker restart portainer"` (set once, at
+  issuance time) handles the "Portainer must restart to pick up a renewed
+  cert" problem permanently — no separate cron job invented for this, it
+  reuses certbot's own standard renewal mechanism.
+
+**Security decisions made:**
+- Image pinned to an exact version (`2.45.3`), not `:latest` — upgrades are
+  a deliberate, reviewed action (bump tag → test → deploy), not something
+  that silently changes on a routine pull.
+- `security_opt: no-new-privileges:true` set on the container.
+- Only port `9443` (HTTPS UI) is published. Port `8000` (Edge Agent, for
+  managing *other* remote Docker hosts) is intentionally not opened — this
+  VPS only ever needs to manage itself, so that port/feature is unused
+  attack surface and was left closed.
+- Real, trusted HTTPS certificate — no browser trust warning, no
+  self-signed cert.
+- Admin account must be created within 5 minutes of the container's first
+  start, or the setup step locks (documented recovery: wipe and recreate
+  just the `portainer_data` volume — never touches any SPARK data).
+- Port `9443` is **intentionally left open to all IPs, not restricted via
+  `ufw`** — explicit operator decision, since the operator connects from
+  multiple/changing IPs and a single-IP firewall rule would lock them out
+  without meaningfully improving security (Portainer's own login is the
+  real gate here, same as any admin panel reachable over the internet).
+
+**Automated validation added (new, closes a real gap — no infra script or
+compose file in this repo had any automated check before this):**
+- `infra-validate` CI job (gated on changes to `infra/**` or `gateway/**`):
+  validates every `docker-compose*.yml` (including the combined
+  `prod.yml` + `prod.selfhosted.yml` that's actually deployed) via
+  `docker compose config`, shellchecks every `infra/scripts/*.sh`, and
+  syntax-checks `gateway/nginx.conf` via a real `nginx -t` run (using
+  throwaway self-signed certs generated at exactly the paths nginx.conf
+  references, so it validates structure without needing real certs/DNS).
+  Wired into the required `CI Result` aggregate job.
+- This catches mechanical mistakes (broken YAML, invalid compose schema,
+  shell bugs, nginx syntax errors) before merge. It does **not** replace
+  real verification of anything that depends on the live VPS (DNS
+  actually resolving, the real cert actually existing, containers actually
+  being healthy) — those still require actually running things there.
+
+**Verification required before considering this fully done (pending,
+by the user's own choice, to be done after all other gaps are closed):**
+1. Add a DNS A record: `portainer.spark.sanjivo.com` → VPS IP.
+2. Run the `certbot certonly --webroot ... --deploy-hook "docker restart
+   portainer"` command from `install-portainer.sh`'s header.
+3. Run `infra/scripts/install-portainer.sh` on the VPS.
+4. Create the admin account within the 5-minute window.
+5. Confirm `https://portainer.spark.sanjivo.com:9443` shows all SPARK
+   containers with correct health/uptime, and confirm restart/stop/start
+   work on a non-critical container as a smoke test.
+
+**Explicitly NOT done (separate, later work, by explicit decision):**
+- The custom add-on for stale-image alerts and backup status (items 4 & 5)
+  — scoped as a distinct, smaller follow-up task, not part of this change.
+- A second, separate server for true machine-level independence.
+- Restricting the firewall to a specific IP — deliberately rejected (see
+  above), not merely deferred.

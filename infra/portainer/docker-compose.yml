@@ -1,0 +1,103 @@
+# infra/portainer/docker-compose.yml
+#
+# Portainer CE — container management/monitoring dashboard for the SPARK VPS.
+#
+# WHY THIS FILE IS SEPARATE FROM docker-compose.prod.yml / docker-compose.prod.selfhosted.yml:
+#   Portainer is NOT part of the SPARK application. It is an external operations
+#   tool that observes and controls SPARK's containers from the outside, the same
+#   way a security guard watches a building without being part of the building.
+#   Keeping it in its own compose file (its own "circle") means:
+#     - It is started/stopped/updated completely independently of SPARK itself.
+#     - A `docker compose -f docker-compose.prod.yml ... down` on the app stack
+#       never touches Portainer, and vice versa — and critically, Portainer's
+#       presence or absence can NEVER affect whether SPARK's own stack starts.
+#       (An earlier draft of this file considered routing Portainer's TLS
+#       through nginx with a shared network; that was rejected because it
+#       would have made nginx — and therefore the entire SPARK stack —
+#       fail to start if Portainer's network didn't already exist. Real TLS
+#       without that risk is achieved below instead: Portainer gets its own
+#       dedicated Let's Encrypt certificate and serves HTTPS directly.)
+#
+# HOW IT GETS REAL TLS (not self-signed, no coupling to SPARK's nginx):
+#   Portainer serves HTTPS itself, directly, using a real Let's Encrypt
+#   certificate issued standalone for portainer.spark.sanjivo.com — mounted
+#   read-only from the host's existing /etc/letsencrypt directory (the same
+#   certbot already used for the main site, just a separate certificate
+#   under a separate name, so renewing/revoking it can never touch the
+#   site's own cert). See infra/scripts/install-portainer.sh for the
+#   one-time DNS + certbot steps this depends on.
+#   After every renewal, Portainer must be restarted once to pick up the
+#   new cert file (Portainer reads it at startup, not continuously) — see
+#   install-portainer.sh's own notes for the one-line cron addition that
+#   automates this, the same "restart after renew" pattern certbot
+#   deploy-hooks commonly use.
+#
+# WHAT IT NEEDS AND WHY:
+#   - /var/run/docker.sock mounted read-write: this is how Portainer sees and
+#     controls containers. It does NOT reach SPARK over the network at all —
+#     all control goes through the Docker Engine API via this socket. That is
+#     also why Portainer does NOT need to join SPARK's application network.
+#   - /etc/letsencrypt mounted read-only: so it can read its own certificate
+#     files. Read-only so Portainer itself can never modify or interfere
+#     with any certificate on the host, including the main site's.
+#   - Its own named volume (portainer_data): stores Portainer's own database
+#     (its admin user, settings, sessions) so they survive container restarts
+#     and `docker compose pull && up -d` upgrades.
+#   - restart: unless-stopped: if Portainer's own container crashes or the VPS
+#     reboots, Docker brings it back automatically — consistent with every
+#     other long-running service in this infra. If it does NOT come back,
+#     SPARK itself is completely unaffected; only the dashboard/management
+#     UI is unavailable until it's restarted.
+#
+# VERSION PINNING:
+#   Pinned to a specific release (not ":latest") so upgrades are a deliberate,
+#   reviewed action (bump the tag, test, deploy) rather than something that
+#   silently changes behavior on a routine `docker compose pull`.
+#
+# PORTS:
+#   Only 9443 (HTTPS web UI) is published, now serving a real certificate
+#   instead of Portainer's self-signed default. The 8000 "Edge Agent" port
+#   stays closed — this VPS only ever manages itself, so that feature is
+#   unused attack surface.
+#
+# FIRST-TIME SETUP (see infra/scripts/install-portainer.sh for the full flow):
+#   Portainer requires you to create its admin account within 5 minutes of the
+#   container's FIRST start. If you miss that window, the fix is documented in
+#   the install script's output — it is not a sign of anything broken.
+#
+# FIREWALL — DELIBERATELY NOT RESTRICTED TO ONE IP:
+#   Access is protected by Portainer's own login (username/password) plus
+#   real TLS, not by IP allow-listing. This is deliberate: the operator
+#   connects from multiple IPs/networks, so locking this port to a single
+#   IP would just lock them out without adding real protection — the login
+#   is the actual gate here.
+
+services:
+  portainer:
+    image: portainer/portainer-ce:2.45.3
+    container_name: portainer
+    restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+    command:
+      - --sslcert
+      - /certs/live/portainer.spark.sanjivo.com/fullchain.pem
+      - --sslkey
+      - /certs/live/portainer.spark.sanjivo.com/privkey.pem
+    ports:
+      - "9443:9443"
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+      - /etc/letsencrypt:/certs:ro
+      - portainer_data:/data
+    networks:
+      - portainer_net
+
+networks:
+  portainer_net:
+    name: portainer_net
+    driver: bridge
+
+volumes:
+  portainer_data:
+    name: portainer_data

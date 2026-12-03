@@ -36,7 +36,7 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 INFRA_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
-cd "$INFRA_DIR"
+cd "$INFRA_DIR" || exit
 
 COMPOSE=(docker compose -f docker-compose.prod.yml -f docker-compose.prod.selfhosted.yml)
 BUCKET="spark-app-media-2026"
