@@ -46,6 +46,7 @@ jobs:
       analytics-service: ${{ steps.filter.outputs.analytics-service }}
       assessment-service: ${{ steps.filter.outputs.assessment-service }}
       essay-service: ${{ steps.filter.outputs.essay-service }}
+      infra: ${{ steps.filter.outputs.infra }}
     steps:
       # fetch-depth: 0 (full history) only matters for the `push` trigger —
       # on push, paths-filter diffs against the pre-push commit via git, and
@@ -81,6 +82,9 @@ jobs:
               - 'services/assessment-service/**'
             essay-service:
               - 'services/essay-service/**'
+            infra:
+              - 'infra/**'
+              - 'gateway/**'
 
   # ── Backend — one matrix job per service, each independently skippable.
   #
@@ -223,10 +227,70 @@ jobs:
   # the one single check branch protection needs to require. It fails the
   # merge on a real `failure`/`cancelled`, and correctly ignores a
   # legitimate `skipped` (nothing in that area changed).
+  # ── Infra validation — compose files, nginx config, shell scripts.
+  #
+  # Why this exists: infra/*.yml, infra/portainer/*.yml, infra/scripts/*.sh
+  # and gateway/nginx.conf have no application-level test suite (they're
+  # not Python/JS code) and previously had zero automated check of any
+  # kind — mistakes here were only ever caught by manually running things
+  # on the VPS. This job catches the cheap, mechanical mistakes (broken
+  # YAML, invalid compose schema, shell script bugs, broken nginx syntax)
+  # before merge, without pretending to replace real execution on the VPS
+  # for anything that depends on the live environment (DNS, real certs,
+  # actual container state) — those still have to be verified for real.
+  infra-validate:
+    name: Validate infra (compose, nginx, scripts)
+    needs: changes
+    if: needs.changes.outputs.infra == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Validate docker-compose files (syntax + schema)
+        working-directory: infra
+        run: |
+          set -euo pipefail
+          for f in docker-compose*.yml portainer/docker-compose.yml; do
+            echo "=== $f ==="
+            docker compose -f "$f" config --quiet
+          done
+          echo "=== combined prod + prod.selfhosted (what's actually deployed) ==="
+          docker compose -f docker-compose.prod.yml -f docker-compose.prod.selfhosted.yml config --quiet
+
+      - name: Shellcheck infra scripts
+        run: |
+          sudo apt-get update -y
+          sudo apt-get install -y --no-install-recommends shellcheck
+          shellcheck infra/scripts/*.sh
+
+      - name: Validate nginx.conf syntax
+        run: |
+          set -euo pipefail
+          # nginx -t refuses to even parse the file if an ssl_certificate
+          # path it references doesn't exist on disk, so generate
+          # throwaway self-signed certs at exactly the paths nginx.conf
+          # points to -- this validates real config syntax/structure
+          # without needing real certs or DNS, and automatically covers
+          # any domain added to nginx.conf later (nothing hardcoded here).
+          DOMAINS=$(grep -oP '(?<=live/)[^/]+(?=/fullchain.pem)' gateway/nginx.conf | sort -u)
+          for domain in $DOMAINS; do
+            mkdir -p "/tmp/letsencrypt/live/${domain}"
+            openssl req -x509 -newkey rsa:2048 -nodes -days 1 \
+              -keyout "/tmp/letsencrypt/live/${domain}/privkey.pem" \
+              -out "/tmp/letsencrypt/live/${domain}/fullchain.pem" \
+              -subj "/CN=${domain}" 2>/dev/null
+          done
+          docker run --rm \
+            -v "$(pwd)/gateway/nginx.conf:/etc/nginx/nginx.conf:ro" \
+            -v "$(pwd)/gateway/proxy_params.conf:/etc/nginx/proxy_params.conf:ro" \
+            -v "/tmp/letsencrypt:/etc/letsencrypt:ro" \
+            nginx:alpine nginx -t
+
   ci-result:
     name: CI Result
     if: always()
-    needs: [changes, backend-tests, frontend-tests]
+    needs: [changes, backend-tests, frontend-tests, infra-validate]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
