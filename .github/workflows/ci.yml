@@ -249,14 +249,37 @@ jobs:
 
       - name: Validate docker-compose files (syntax + schema)
         working-directory: infra
+        # Several of these files are overlays, never meant to be valid on
+        # their own -- each one's own header comment documents the exact
+        # `-f`/`-f` combination it's used with (e.g. content-live.yml and
+        # integration-test.yml both require dev.yml as a base). Validating
+        # an overlay standalone produces false failures (a service with no
+        # image/build, because the base file that defines it is missing),
+        # not real bugs -- so this validates every combination actually
+        # documented/used in this repo, not every file in isolation.
         run: |
           set -euo pipefail
-          for f in docker-compose*.yml portainer/docker-compose.yml; do
-            echo "=== $f ==="
-            docker compose -f "$f" config --quiet
-          done
-          echo "=== combined prod + prod.selfhosted (what's actually deployed) ==="
+
+          echo "=== docker-compose.dev.yml (standalone) ==="
+          docker compose -f docker-compose.dev.yml config --quiet
+
+          echo "=== docker-compose.prod.yml (standalone) ==="
+          docker compose -f docker-compose.prod.yml config --quiet
+
+          echo "=== prod.yml + prod.selfhosted.yml (what's actually deployed) ==="
           docker compose -f docker-compose.prod.yml -f docker-compose.prod.selfhosted.yml config --quiet
+
+          echo "=== dev.yml + content-live.yml ==="
+          docker compose -f docker-compose.dev.yml -f docker-compose.content-live.yml config --quiet
+
+          echo "=== dev.yml + integration-test.yml ==="
+          docker compose -f docker-compose.dev.yml -f docker-compose.integration-test.yml config --quiet
+
+          echo "=== dev.yml + selfhosted.yml ==="
+          docker compose -f docker-compose.dev.yml -f docker-compose.selfhosted.yml config --quiet
+
+          echo "=== portainer/docker-compose.yml (standalone) ==="
+          docker compose -f portainer/docker-compose.yml config --quiet
 
       - name: Shellcheck infra scripts
         run: |
