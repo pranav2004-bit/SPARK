@@ -51,7 +51,7 @@ if [ ! -f "$CERT_PATH" ]; then
   exit 1
 fi
 
-cd "${INFRA_DIR}/portainer"
+cd "${INFRA_DIR}/portainer" || exit
 
 if docker ps --format '{{.Names}}' | grep -qx "portainer"; then
   echo "[install-portainer] Portainer is already running. Nothing to do."

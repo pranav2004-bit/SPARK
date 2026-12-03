@@ -31,7 +31,7 @@ export MSYS_NO_PATHCONV=1
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 INFRA_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
-cd "$INFRA_DIR"
+cd "$INFRA_DIR" || exit
 
 if [ $# -ne 1 ]; then
   echo "Usage: $0 /path/to/prod_data_export_<timestamp>.tar.gz" >&2
