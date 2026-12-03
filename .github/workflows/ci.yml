@@ -247,6 +247,21 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: Create placeholder .env files for compose validation
+        # docker-compose.prod.yml's services each point at a real
+        # services/<name>-service/.env file via `env_file:` -- correctly
+        # gitignored (they hold real secrets) and so never present in a
+        # fresh checkout. `docker compose config` requires the file to
+        # merely EXIST to parse at all, regardless of its contents, so
+        # these are empty placeholders purely to satisfy that -- no real
+        # or fake secret values, nothing committed, nothing used beyond
+        # this one validation step in this ephemeral CI runner.
+        run: |
+          for svc in auth-service user-service resource-service practice-service \
+                     notification-service analytics-service assessment-service essay-service; do
+            touch "services/${svc}/.env"
+          done
+
       - name: Validate docker-compose files (syntax + schema)
         working-directory: infra
         # Several of these files are overlays, never meant to be valid on
