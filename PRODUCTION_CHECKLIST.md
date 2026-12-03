@@ -887,3 +887,72 @@ Also changed the connection method: the old version connected directly over TCP 
 - These backups live on the VPS's own disk. They survive container crashes/restarts (independent of container lifecycle), but not a full VPS/disk failure — a copy off the VPS entirely (e.g., downloaded periodically, same idea as `migration_dumps`) would be needed for that, not implemented here.
 
 **Verification required before considering this done:** run `install-backup-cron.sh` once on the VPS, then run `backup.sh` manually immediately after to confirm a real successful run (don't just trust that cron will eventually fire) — see the install script's own closing output for the exact command.
+
+## 19. Portainer — Container Operations Dashboard (Monitoring + Controls)
+
+**What was added:** Portainer CE (pinned `2.45.3`), deployed via its own
+`infra/portainer/docker-compose.yml`, installed with the one-time
+`infra/scripts/install-portainer.sh`.
+
+**Deliberately kept outside the SPARK application's own circle:**
+Portainer is not listed in `docker-compose.prod.yml` or
+`docker-compose.prod.selfhosted.yml`, and does not join SPARK's application
+network. It only talks to Docker via the mounted `/var/run/docker.sock` —
+never over the network to any SPARK container. This means:
+- Starting/stopping/updating the SPARK app stack never touches Portainer.
+- Portainer crashing, restarting, or being upgraded never touches SPARK.
+- It is isolated from SPARK at the **container/process level** (a SPARK
+  container crashing, hanging, or being redeployed has no effect on it).
+- It is **not** isolated at the **machine level** — it shares the same VPS,
+  same Docker engine, same disk and CPU/RAM pool as SPARK. If the VPS itself
+  goes down (disk failure, host outage), Portainer goes down with it. True
+  machine-level independence would require a second, separate server — not
+  implemented here; judged not worth the added cost/complexity given how
+  rare whole-VPS failures are, versus the common failure modes (container
+  crash, bad deploy, resource spike) Portainer already covers well.
+
+**Covers (of the 6 original requirements):**
+1. Container healthy status — yes, built in.
+2. Container age/uptime — yes, built in.
+3. Unhealthy status / red alerts — yes, built in.
+4. Stale-image alerts — **no**, not a Portainer concept; deferred to a
+   separate, small custom add-on (not built yet, by explicit decision).
+5. Daily/monthly backup success/failure status — **no**, Portainer has no
+   knowledge of `backup.sh`'s manifests; same deferred custom add-on as #4.
+6. Restart/stop/start/update controls from the panel — yes, built in,
+   gated behind Portainer's own login (username/password set on first run).
+
+**Security decisions made:**
+- Image pinned to an exact version (`2.45.3`), not `:latest` — upgrades are
+  a deliberate, reviewed action (bump tag → test → deploy), not something
+  that silently changes on a routine pull.
+- `security_opt: no-new-privileges:true` set on the container.
+- Only port `9443` (HTTPS UI) is published. Port `8000` (Edge Agent, for
+  managing *other* remote Docker hosts) is intentionally not opened — this
+  VPS only ever needs to manage itself, so that port/feature is unused
+  attack surface and was left closed.
+- Self-signed HTTPS certificate (Portainer's default) — the browser will
+  warn on first visit; this is expected, not a misconfiguration. Using a
+  real certificate (e.g. via the existing nginx/Let's Encrypt setup) is a
+  possible future hardening step, not required to use Portainer safely
+  (traffic is still encrypted; only certificate *trust* differs).
+- Admin account must be created within 5 minutes of the container's first
+  start, or the setup step locks (documented recovery: wipe and recreate
+  just the `portainer_data` volume — never touches any SPARK data).
+- Recommended (operator's choice, not enforced by the script): restrict
+  port `9443` via `ufw` to a known IP rather than leaving it open to the
+  world. Covered in the install script's closing output.
+
+**Verification required before considering this fully done:** run
+`infra/scripts/install-portainer.sh` on the VPS, create the admin account
+within the 5-minute window, confirm `https://<vps-ip>:9443` shows all SPARK
+containers with correct health/uptime, and confirm restart/stop/start work
+on a non-critical container as a smoke test.
+
+**Explicitly NOT done (separate, later work):**
+- The custom add-on for stale-image alerts and backup status (items 4 & 5)
+  — scoped as a distinct, smaller follow-up task, not part of this change.
+- A second, separate server for true machine-level independence.
+- Restricting the firewall to a specific IP (left as an operator decision,
+  with exact commands provided, since it depends on whether the user has a
+  fixed IP worth restricting to).

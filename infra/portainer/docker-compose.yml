@@ -1,0 +1,69 @@
+# infra/portainer/docker-compose.yml
+#
+# Portainer CE — container management/monitoring dashboard for the SPARK VPS.
+#
+# WHY THIS FILE IS SEPARATE FROM docker-compose.prod.yml / docker-compose.prod.selfhosted.yml:
+#   Portainer is NOT part of the SPARK application. It is an external operations
+#   tool that observes and controls SPARK's containers from the outside, the same
+#   way a security guard watches a building without being part of the building.
+#   Keeping it in its own compose file (its own "circle") means:
+#     - It is started/stopped/updated completely independently of SPARK itself.
+#     - A `docker compose -f docker-compose.prod.yml ... down` on the app stack
+#       never touches Portainer, and vice versa.
+#     - It is obvious, to anyone reading the repo, that this is an ops tool and
+#       not an application dependency.
+#
+# WHAT IT NEEDS AND WHY:
+#   - /var/run/docker.sock mounted read-write: this is how Portainer sees and
+#     controls containers. It does NOT reach SPARK over the network at all —
+#     all control goes through the Docker Engine API via this socket. That is
+#     also why Portainer does NOT need to join SPARK's application network.
+#   - Its own named volume (portainer_data): stores Portainer's own database
+#     (its admin user, settings, sessions) so they survive container restarts
+#     and `docker compose pull && up -d` upgrades.
+#   - restart: unless-stopped: if Portainer's own container crashes or the VPS
+#     reboots, Docker brings it back automatically — consistent with every
+#     other long-running service in this infra. If it does NOT come back,
+#     SPARK itself is completely unaffected (see rationale above); only the
+#     dashboard/management UI is unavailable until it's restarted.
+#
+# VERSION PINNING:
+#   Pinned to a specific release (not ":latest") so upgrades are a deliberate,
+#   reviewed action (bump the tag, test, deploy) rather than something that
+#   silently changes behavior on a routine `docker compose pull`.
+#
+# PORTS:
+#   Only 9443 (HTTPS web UI) is published. The 8000 "Edge Agent" port is
+#   intentionally NOT opened — this VPS has exactly one Docker host to manage
+#   (itself), so the Edge Agent feature (for managing OTHER remote Docker
+#   hosts) is not needed. Not opening it is deliberate: every open port is an
+#   attack surface, and we don't open ports for features we don't use.
+#
+# FIRST-TIME SETUP (see infra/scripts/install-portainer.sh for the full flow):
+#   Portainer requires you to create its admin account within 5 minutes of the
+#   container's FIRST start. If you miss that window, the fix is documented in
+#   the install script's output — it is not a sign of anything broken.
+
+services:
+  portainer:
+    image: portainer/portainer-ce:2.45.3
+    container_name: portainer
+    restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+    ports:
+      - "9443:9443"
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+      - portainer_data:/data
+    networks:
+      - portainer_net
+
+networks:
+  portainer_net:
+    name: portainer_net
+    driver: bridge
+
+volumes:
+  portainer_data:
+    name: portainer_data
