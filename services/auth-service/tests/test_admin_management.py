@@ -288,6 +288,10 @@ def test_create_admin_with_name_and_email(it_user):
     assert data["data"]["email"] == "newadmin@test.com"
     assert data["data"]["name"] == "Alice"
     assert data["data"]["is_active"] is True
+    # The create response must surface the real default password so the
+    # frontend never has to show a hardcoded value that can silently drift
+    # out of sync with the live ADMIN_DEFAULT_PASSWORD setting.
+    assert data["data"]["password"] == settings.ADMIN_DEFAULT_PASSWORD
 
 
 @pytest.mark.django_db
@@ -514,6 +518,7 @@ def test_reset_admin_to_default_password_as_it(it_user):
 
     resp = _post(token, f"{BASE}/admins/{admin.id}/reset-default-password/", {})
     assert resp.status_code == 200
+    assert resp.json()["data"]["password"] == settings.ADMIN_DEFAULT_PASSWORD
     admin.refresh_from_db()
     assert admin.check_password(settings.ADMIN_DEFAULT_PASSWORD)
     assert admin.force_password_change is True

@@ -40,6 +40,11 @@ def test_it_can_reset_student_password(it_user, student_user):
     token = _login_token("it@test.com", "It@pass123", "it")
     resp = _post(token, f"{BASE}/student/{student_user.student_id}/reset-password/", {})
     assert resp.status_code == 200
+    # The response must surface the real password that was set, read live
+    # from settings, so callers never have to assume/hardcode what the
+    # reset password is (the root cause of the default-password-drift
+    # incident this endpoint was patched for).
+    assert resp.json()["data"]["password"] == settings.STUDENT_DEFAULT_PASSWORD
 
     student_user.refresh_from_db()
     assert student_user.check_password(settings.STUDENT_DEFAULT_PASSWORD)
