@@ -133,7 +133,7 @@ class StudentCreateSerializer(serializers.Serializer):
 
         # Step 1 — create auth account first so the student can log in immediately.
         try:
-            create_student_auth(
+            default_password = create_student_auth(
                 user_id=str(user_id),
                 student_id=validated_data["student_id"],
                 institution_id=str(institution_id) if institution_id else None,
@@ -162,6 +162,11 @@ class StudentCreateSerializer(serializers.Serializer):
             )
             raise
 
+        # Transient, non-persisted attribute: carries the real default password
+        # back to the view layer so the API response (and ultimately the IT
+        # portal UI) can show the student's actual password instead of a
+        # hardcoded guess. Not a Student model field — never saved to the DB.
+        student._default_password = default_password
         return student
 
 

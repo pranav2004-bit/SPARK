@@ -295,13 +295,18 @@ export default function ITSuperAdminsPage() {
   async function onCreateSuperAdmin(data: CreateSuperAdminForm) {
     setCreateLoading(true);
     try {
-      const res = await api.post<{ data: SuperAdminRecord }>("/auth/super-admins/", {
+      const res = await api.post<{ data: SuperAdminRecord & { password?: string } }>("/auth/super-admins/", {
         name: data.name?.trim() ?? "",
         email: data.email,
         department: data.department,
       });
-      setSuperAdmins((prev) => [res.data.data, ...prev]);
-      toastSuccess("Super admin account created.");
+      const { password: newPassword, ...created } = res.data.data;
+      setSuperAdmins((prev) => [created, ...prev]);
+      toastSuccess(
+        newPassword
+          ? `Super admin account created. Default password: ${newPassword}`
+          : "Super admin account created."
+      );
       setShowCreate(false);
       createForm.reset();
     } catch (err) {
@@ -343,9 +348,16 @@ export default function ITSuperAdminsPage() {
     if (!resetDefaultTarget) return;
     setResetDefaultLoading(true);
     try {
-      await api.post(`/auth/super-admins/${resetDefaultTarget.id}/reset-default-password/`);
+      const res = await api.post<{ data?: { password?: string } }>(
+        `/auth/super-admins/${resetDefaultTarget.id}/reset-default-password/`
+      );
       broadcastAdminEvent({ type: "ADMIN_PASSWORD_RESET", id: resetDefaultTarget.id });
-      toastSuccess(`Password reset to default for ${superAdminLabel(resetDefaultTarget)}.`);
+      const newPassword = res.data.data?.password;
+      toastSuccess(
+        newPassword
+          ? `Password for ${superAdminLabel(resetDefaultTarget)} reset to ${newPassword}.`
+          : `Password reset to default for ${superAdminLabel(resetDefaultTarget)}.`
+      );
       setResetDefaultTarget(null);
     } catch (err) {
       toastError(extractError(err));
@@ -579,7 +591,7 @@ export default function ITSuperAdminsPage() {
                 })}
               />
               <p className="text-xs" style={{ color: "var(--color-text-muted)" }}>
-                Default password <strong>spark@123</strong> will be assigned. The super admin can change it after first login.
+                The platform's default password will be assigned and shown once the account is created. The super admin can change it after first login.
               </p>
             </div>
             <div className="flex justify-end gap-3 mt-5">
@@ -627,7 +639,7 @@ export default function ITSuperAdminsPage() {
             <p className="text-sm" style={{ color: "var(--color-text-muted)" }}>
               This will reset the password for{" "}
               <strong style={{ color: "var(--color-text)" }}>{superAdminLabel(resetDefaultTarget)}</strong>{" "}
-              back to <strong>spark@123</strong>.
+              back to the platform default. The new password will be shown once the reset completes.
             </p>
             <div className="rounded-xl p-4" style={{ background: "var(--color-warning-bg, #fef9c3)", border: "1px solid var(--color-warning, #ca8a04)20" }}>
               <p className="text-xs" style={{ color: "var(--color-warning, #92400e)" }}>

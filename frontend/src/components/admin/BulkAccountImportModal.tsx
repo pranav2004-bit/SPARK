@@ -47,6 +47,7 @@ interface BulkImportResult {
   created: number;
   rejected: number;
   results: BulkResultRow[];
+  default_password?: string;
 }
 
 type ModalStep = "configure" | "importing" | "results";
@@ -542,7 +543,7 @@ export function BulkAccountImportModal({
               </div>
 
               <p className="text-xs" style={{ color: "var(--color-text-muted)" }}>
-                Default password <strong>spark@123</strong> will be assigned to every account created. Each {entityLabel.toLowerCase()} can change it after first login.
+                The platform's default password will be assigned to every account created, and shown once the import completes. Each {entityLabel.toLowerCase()} can change it after first login.
               </p>
 
               {apiError && (
@@ -580,6 +581,12 @@ export function BulkAccountImportModal({
                 <StatCard value={importResult.created} label="Created" color="success" />
                 <StatCard value={importResult.rejected} label="Rejected" color={importResult.rejected > 0 ? "danger" : "neutral"} />
               </div>
+
+              {importResult.created > 0 && importResult.default_password && (
+                <p className="text-xs" style={{ color: "var(--color-text-muted)" }}>
+                  Default password for the {importResult.created.toLocaleString()} created {(importResult.created === 1 ? entityLabel : entityLabelPlural).toLowerCase()}: <strong>{importResult.default_password}</strong>. Each can change it after first login.
+                </p>
+              )}
 
               {rejectedRows.length > 0 && (
                 <div>

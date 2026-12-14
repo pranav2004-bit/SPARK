@@ -227,19 +227,28 @@ def create_student_auth(
     user_id: str,
     student_id: str,
     institution_id: Optional[str],
-) -> None:
+) -> Optional[str]:
     """
     Create an auth User for a newly created student.
+
+    Returns the plaintext default password that was actually set, as reported
+    by auth-service — this is the single source of truth for what a student's
+    real password is, so callers can surface it instead of assuming/hardcoding
+    a value that can silently drift out of sync with auth-service's own
+    STUDENT_DEFAULT_PASSWORD setting. Returns None if auth-service's response
+    is missing the field (e.g. an older auth-service build) rather than
+    raising — the account was still created successfully either way.
 
     Raises RuntimeError on failure — the caller must treat this as a hard
     error because the student cannot log in without an auth account.
     """
-    _call("POST", "/api/auth/internal/students/", {
+    response = _call("POST", "/api/auth/internal/students/", {
         "user_id": user_id,
         "student_id": student_id,
         "institution_id": institution_id,
     })
     logger.info("Auth account created for student_id=%s", student_id)
+    return (response.get("data") or {}).get("password")
 
 
 def set_student_active(student_id: str, is_active: bool) -> None:
