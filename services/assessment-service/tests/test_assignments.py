@@ -61,8 +61,9 @@ def _payload(paper, **overrides):
 # ── Creation ─────────────────────────────────────────────────────────────────
 
 class TestCreateAssignment:
+    @patch("assessments.views.fetch_batch_roster", return_value=[])
     @patch("assessments.views.snapshot_roster_and_allocate")
-    def test_creates_assignment_scheduled_by_default(self, mock_snap, admin_client, published_paper):
+    def test_creates_assignment_scheduled_by_default(self, mock_snap, mock_roster, admin_client, published_paper):
         mock_snap.return_value = 0
         resp = admin_client.post("/api/assessments/admin/assignments/", _payload(published_paper), format="json")
         assert resp.status_code == 201
@@ -71,15 +72,17 @@ class TestCreateAssignment:
         assert body["pass_cutoff_percentage"] == 40  # default
         mock_snap.assert_called_once()
 
+    @patch("assessments.views.fetch_batch_roster", return_value=[])
     @patch("assessments.views.snapshot_roster_and_allocate")
-    def test_department_sections_defaults_to_empty_list_when_omitted(self, mock_snap, admin_client, published_paper):
+    def test_department_sections_defaults_to_empty_list_when_omitted(self, mock_snap, mock_roster, admin_client, published_paper):
         mock_snap.return_value = 0
         resp = admin_client.post("/api/assessments/admin/assignments/", _payload(published_paper), format="json")
         assert resp.status_code == 201
         assert resp.json()["data"]["department_sections"] == []
 
+    @patch("assessments.views.fetch_batch_roster", return_value=[])
     @patch("assessments.views.snapshot_roster_and_allocate")
-    def test_department_sections_accepted_and_stored(self, mock_snap, admin_client, published_paper):
+    def test_department_sections_accepted_and_stored(self, mock_snap, mock_roster, admin_client, published_paper):
         mock_snap.return_value = 0
         payload = _payload(published_paper, department_sections=[
             {"department": "CSE", "sections": ["A", "B"]}, {"department": "CSD", "sections": []},
@@ -109,8 +112,9 @@ class TestCreateAssignment:
         resp = admin_client.post("/api/assessments/admin/assignments/", payload, format="json")
         assert resp.status_code == 400
 
+    @patch("assessments.views.fetch_batch_roster", return_value=[])
     @patch("assessments.views.snapshot_roster_and_allocate")
-    def test_roster_failure_rolls_back_whole_assignment(self, mock_snap, admin_client, published_paper):
+    def test_roster_failure_rolls_back_whole_assignment(self, mock_snap, mock_roster, admin_client, published_paper):
         mock_snap.side_effect = RuntimeError("user-service unreachable")
         resp = admin_client.post("/api/assessments/admin/assignments/", _payload(published_paper), format="json")
         assert resp.status_code == 502
@@ -153,6 +157,118 @@ class TestCreateAssignment:
     def test_non_admin_forbidden(self, student_client, published_paper):
         resp = student_client.post("/api/assessments/admin/assignments/", _payload(published_paper), format="json")
         assert resp.status_code == 403
+
+
+# ── Duplicate/overlap guard (rewritten 2026-12-14, production-readiness
+# audit) — the old check blocked ANY second assignment of the same paper to
+# the same batch, even when department_sections scopes didn't overlap at
+# all. It's now overlap-aware: two assignments of the same paper to the
+# same batch are only blocked if they'd actually double-allocate a student.
+# ─────────────────────────────────────────────────────────────────────────
+
+class TestDuplicateAssignmentOverlapGuard:
+    def _post(self, admin_client, paper, batch_id, department_sections=None, **overrides):
+        payload = _payload(paper, batch_id=str(batch_id), **overrides)
+        if department_sections is not None:
+            payload["department_sections"] = department_sections
+        with patch("assessments.views.fetch_batch_roster", return_value=[]), \
+             patch("assessments.views.snapshot_roster_and_allocate", return_value=0):
+            return admin_client.post("/api/assessments/admin/assignments/", payload, format="json")
+
+    def test_same_paper_same_batch_both_unscoped_blocked(self, admin_client, published_paper):
+        batch_id = uuid.uuid4()
+        first = self._post(admin_client, published_paper, batch_id)
+        assert first.status_code == 201
+        second = self._post(admin_client, published_paper, batch_id)
+        assert second.status_code == 400
+        assert "overlapping assignment" in second.json()["message"]
+
+    def test_same_paper_same_batch_disjoint_departments_both_allowed(self, admin_client, published_paper):
+        # This is the exact gap the audit found: CSE and ECE never share a
+        # student, so both assignments must be independently creatable and
+        # run in parallel.
+        batch_id = uuid.uuid4()
+        first = self._post(admin_client, published_paper, batch_id,
+                            department_sections=[{"department": "CSE", "sections": []}])
+        assert first.status_code == 201
+        second = self._post(admin_client, published_paper, batch_id,
+                             department_sections=[{"department": "ECE", "sections": []}])
+        assert second.status_code == 201
+
+    def test_same_paper_same_batch_disjoint_sections_same_department_allowed(self, admin_client, published_paper):
+        batch_id = uuid.uuid4()
+        first = self._post(admin_client, published_paper, batch_id,
+                            department_sections=[{"department": "CSE", "sections": ["A", "B"]}])
+        assert first.status_code == 201
+        second = self._post(admin_client, published_paper, batch_id,
+                             department_sections=[{"department": "CSE", "sections": ["C", "D"]}])
+        assert second.status_code == 201
+
+    def test_same_paper_same_batch_overlapping_sections_blocked(self, admin_client, published_paper):
+        batch_id = uuid.uuid4()
+        first = self._post(admin_client, published_paper, batch_id,
+                            department_sections=[{"department": "CSE", "sections": ["A", "B"]}])
+        assert first.status_code == 201
+        second = self._post(admin_client, published_paper, batch_id,
+                             department_sections=[{"department": "CSE", "sections": ["B", "C"]}])
+        assert second.status_code == 400
+
+    def test_whole_department_overlaps_a_narrower_section_within_it(self, admin_client, published_paper):
+        batch_id = uuid.uuid4()
+        first = self._post(admin_client, published_paper, batch_id,
+                            department_sections=[{"department": "CSE", "sections": []}])
+        assert first.status_code == 201
+        second = self._post(admin_client, published_paper, batch_id,
+                             department_sections=[{"department": "CSE", "sections": ["A"]}])
+        assert second.status_code == 400
+
+    def test_unscoped_assignment_overlaps_any_scoped_one(self, admin_client, published_paper):
+        batch_id = uuid.uuid4()
+        first = self._post(admin_client, published_paper, batch_id,
+                            department_sections=[{"department": "CSE", "sections": []}])
+        assert first.status_code == 201
+        second = self._post(admin_client, published_paper, batch_id)  # whole batch
+        assert second.status_code == 400
+
+    def test_overlap_check_is_case_insensitive(self, admin_client, published_paper):
+        batch_id = uuid.uuid4()
+        first = self._post(admin_client, published_paper, batch_id,
+                            department_sections=[{"department": "CSE", "sections": ["A"]}])
+        assert first.status_code == 201
+        second = self._post(admin_client, published_paper, batch_id,
+                             department_sections=[{"department": "cse", "sections": ["a"]}])
+        assert second.status_code == 400
+
+    def test_different_batch_never_blocked_regardless_of_overlap(self, admin_client, published_paper):
+        first = self._post(admin_client, published_paper, uuid.uuid4())
+        assert first.status_code == 201
+        second = self._post(admin_client, published_paper, uuid.uuid4())
+        assert second.status_code == 201
+
+    def test_different_papers_same_batch_same_scope_both_allowed(self, admin_client, published_paper, paper_with_empty_set):
+        # Explicit user decision (2026-12-14 audit): admins may freely
+        # schedule two DIFFERENT papers against the exact same batch/scope
+        # at overlapping times — only the student side (start-session) is
+        # where a double-booking is actually prevented, not creation. A
+        # second set/question is added so this paper also passes readiness.
+        q = Question.objects.create(set=paper_with_empty_set.sets.first(), question_text="1+1?", marks=1)
+        QuestionOption.objects.create(question=q, label="A", text="2", is_correct=True, order=1)
+        QuestionOption.objects.create(question=q, label="B", text="3", order=2)
+        batch_id = uuid.uuid4()
+        first = self._post(admin_client, published_paper, batch_id)
+        assert first.status_code == 201
+        second = self._post(admin_client, paper_with_empty_set, batch_id)
+        assert second.status_code == 201
+
+    def test_closed_assignment_does_not_block_a_fully_overlapping_retake(self, admin_client, published_paper):
+        batch_id = uuid.uuid4()
+        first_resp = self._post(admin_client, published_paper, batch_id)
+        assert first_resp.status_code == 201
+        first = BatchAssignment.objects.get(pk=first_resp.json()["data"]["id"])
+        first.status = ASSIGNMENT_STATUS_CLOSED
+        first.save(update_fields=["status"])
+        second = self._post(admin_client, published_paper, batch_id)
+        assert second.status_code == 201
 
 
 # ── Assignment-readiness checks (moved here from publish/, 2026-08-14) ─────
@@ -206,7 +322,8 @@ class TestAssignmentReadinessChecks:
     def test_multiple_correct_question_with_two_correct_accepted(self, admin_client):
         from assessments.models import MCQ_TYPE_MULTIPLE
         paper = self._paper_with_sets([[(1, MCQ_TYPE_MULTIPLE, 2)]])
-        with patch("assessments.views.snapshot_roster_and_allocate", return_value=0):
+        with patch("assessments.views.fetch_batch_roster", return_value=[]), \
+             patch("assessments.views.snapshot_roster_and_allocate", return_value=0):
             resp = admin_client.post("/api/assessments/admin/assignments/", _payload(paper), format="json")
         assert resp.status_code == 201
 
@@ -228,7 +345,8 @@ class TestAssignmentReadinessChecks:
         q = Question.objects.create(set=qset, question_text="2+2?", marks=1, mcq_type=MCQ_TYPE_SINGLE)
         QuestionOption.objects.create(question=q, label="A", text="4", is_correct=True, order=1)
         QuestionOption.objects.create(question=q, label="B", text="5", is_correct=False, order=2)
-        with patch("assessments.views.snapshot_roster_and_allocate", return_value=0):
+        with patch("assessments.views.fetch_batch_roster", return_value=[]), \
+             patch("assessments.views.snapshot_roster_and_allocate", return_value=0):
             resp = admin_client.post("/api/assessments/admin/assignments/", _payload(paper_with_empty_set), format="json")
         assert resp.status_code == 201
 
@@ -236,16 +354,18 @@ class TestAssignmentReadinessChecks:
 # ── Immutability lock (completes Task 2.2's stub) ───────────────────────────
 
 class TestImmutabilityLock:
+    @patch("assessments.views.fetch_batch_roster", return_value=[])
     @patch("assessments.views.snapshot_roster_and_allocate")
-    def test_paper_locks_once_assigned(self, mock_snap, admin_client, published_paper):
+    def test_paper_locks_once_assigned(self, mock_snap, mock_roster, admin_client, published_paper):
         mock_snap.return_value = 0
         assert published_paper.is_locked() is False
         admin_client.post("/api/assessments/admin/assignments/", _payload(published_paper), format="json")
         published_paper.refresh_from_db()
         assert published_paper.is_locked() is True
 
+    @patch("assessments.views.fetch_batch_roster", return_value=[])
     @patch("assessments.views.snapshot_roster_and_allocate")
-    def test_locked_paper_rejects_question_edits(self, mock_snap, admin_client, published_paper):
+    def test_locked_paper_rejects_question_edits(self, mock_snap, mock_roster, admin_client, published_paper):
         mock_snap.return_value = 0
         admin_client.post("/api/assessments/admin/assignments/", _payload(published_paper), format="json")
         question = published_paper.sets.first().questions.first()
@@ -1034,8 +1154,9 @@ class TestResetSessionStub:
 # ── Status ───────────────────────────────────────────────────────────────────
 
 class TestAssignmentStatus:
+    @patch("assessments.views.fetch_batch_roster", return_value=[])
     @patch("assessments.views.snapshot_roster_and_allocate")
-    def test_status_before_any_session_exists(self, mock_snap, admin_client, published_paper):
+    def test_status_before_any_session_exists(self, mock_snap, mock_roster, admin_client, published_paper):
         mock_snap.return_value = 7
         resp = admin_client.post("/api/assessments/admin/assignments/", _payload(published_paper), format="json")
         assignment_id = resp.json()["data"]["id"]

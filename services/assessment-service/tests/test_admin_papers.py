@@ -314,7 +314,8 @@ class TestLockedPaperBlocksEveryMutation:
             "global_expire_time": (timezone.now() + timedelta(hours=3)).isoformat(),
             "exam_duration_minutes": 60,
         }
-        with patch("assessments.views.snapshot_roster_and_allocate", return_value=0):
+        with patch("assessments.views.fetch_batch_roster", return_value=[]), \
+             patch("assessments.views.snapshot_roster_and_allocate", return_value=0):
             admin_client.post("/api/assessments/admin/assignments/", payload, format="json")
         paper_chain["paper"].refresh_from_db()
         assert paper_chain["paper"].is_locked() is True

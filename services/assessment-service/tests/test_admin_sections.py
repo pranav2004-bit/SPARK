@@ -51,7 +51,8 @@ def section_chain(db):
 
 
 def _lock(admin_client, paper):
-    with patch("assessments.views.snapshot_roster_and_allocate", return_value=0):
+    with patch("assessments.views.fetch_batch_roster", return_value=[]), \
+         patch("assessments.views.snapshot_roster_and_allocate", return_value=0):
         admin_client.post("/api/assessments/admin/assignments/", _payload(paper), format="json")
     paper.refresh_from_db()
     assert paper.is_locked() is True
@@ -286,7 +287,8 @@ class TestCrossSetSectionCountValidation:
 
     def test_equal_section_counts_across_sets_not_flagged(self, admin_client):
         paper = self._two_set_paper([2, 2])
-        with patch("assessments.views.snapshot_roster_and_allocate", return_value=0):
+        with patch("assessments.views.fetch_batch_roster", return_value=[]), \
+             patch("assessments.views.snapshot_roster_and_allocate", return_value=0):
             resp = admin_client.post("/api/assessments/admin/assignments/", _payload(paper), format="json")
         assert resp.status_code == 201
 
@@ -294,7 +296,8 @@ class TestCrossSetSectionCountValidation:
         # The rule is explicitly scoped to >1 set — a single-set paper has
         # nothing to compare its section count against.
         paper = self._two_set_paper([3])
-        with patch("assessments.views.snapshot_roster_and_allocate", return_value=0):
+        with patch("assessments.views.fetch_batch_roster", return_value=[]), \
+             patch("assessments.views.snapshot_roster_and_allocate", return_value=0):
             resp = admin_client.post("/api/assessments/admin/assignments/", _payload(paper), format="json")
         assert resp.status_code == 201
 
