@@ -50,6 +50,11 @@ def test_bulk_import_as_it(it_user):
     data = resp.json()["data"]
     assert data["created"] == 2
     assert data["rejected"] == 0
+    # The bulk-create response must surface the real default password used
+    # for every created account, so the frontend never has to show a
+    # hardcoded value that can silently drift out of sync with the live
+    # SUPERADMIN_DEFAULT_PASSWORD setting.
+    assert data["default_password"] == settings.SUPERADMIN_DEFAULT_PASSWORD
 
     sa1 = User.objects.get(email="sabulk1@test.com")
     assert sa1.role == "super_admin"

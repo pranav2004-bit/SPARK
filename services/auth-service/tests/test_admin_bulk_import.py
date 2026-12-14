@@ -52,6 +52,11 @@ def test_bulk_import_as_it(it_user):
     assert data["total"] == 2
     assert data["created"] == 2
     assert data["rejected"] == 0
+    # The bulk-create response must surface the real default password used
+    # for every created account, so the frontend never has to show a
+    # hardcoded value that can silently drift out of sync with the live
+    # ADMIN_DEFAULT_PASSWORD setting.
+    assert data["default_password"] == settings.ADMIN_DEFAULT_PASSWORD
     emails = {r["email"] for r in data["results"] if r["status"] == "created"}
     assert emails == {"bulk1@test.com", "bulk2@test.com"}
 

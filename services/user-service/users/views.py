@@ -250,7 +250,10 @@ class AdminStudentListCreateView(APIView):
             return error_response(message="Validation failed", errors=serializer.errors, status_code=400)
         student = serializer.save()
         return success_response(
-            data=StudentDetailSerializer(student).data,
+            data={
+                **StudentDetailSerializer(student).data,
+                "password": getattr(student, "_default_password", None),
+            },
             message="Student created successfully",
             status_code=201,
         )
@@ -394,6 +397,11 @@ class AdminStudentBulkCreateView(APIView):
         seen: set = set()
         created_count = 0
         rejected_count = 0
+        # Every created row in this batch gets the same shared default
+        # password (same `default_password` argument throughout) — captured
+        # once from the first successful auth-service call and reported back
+        # at the top level, rather than re-fetched or assumed per row.
+        default_password = None
 
         for raw_id in sanitized:
             if not raw_id:
@@ -423,11 +431,13 @@ class AdminStudentBulkCreateView(APIView):
 
                 # Create auth account first; skip this student on failure.
                 try:
-                    create_student_auth(
+                    created_password = create_student_auth(
                         user_id=str(user_id),
                         student_id=raw_id,
                         institution_id=str(institution_id) if institution_id else None,
                     )
+                    if default_password is None:
+                        default_password = created_password
                 except RuntimeError as exc:
                     results.append({"student_id": raw_id, "status": "rejected", "reason": f"Auth error: {exc}"})
                     rejected_count += 1
@@ -465,6 +475,7 @@ class AdminStudentBulkCreateView(APIView):
                 "created": created_count,
                 "rejected": rejected_count,
                 "results": results,
+                "default_password": default_password,
             },
             message=f"Import complete: {created_count} created, {rejected_count} rejected.",
         )

@@ -14,6 +14,7 @@ so permission checks pass in tests.
 import json
 import uuid
 import pytest
+from django.conf import settings
 from django.test import Client
 from django.contrib.auth import get_user_model
 
@@ -83,6 +84,9 @@ class TestInternalStudentCreate:
         assert resp.status_code == 201
         data = resp.json()["data"]
         assert data["student_id"] == "INT001"
+        # user-service's create_student_auth() relies on this field to learn
+        # the real password that was set, instead of assuming/hardcoding it.
+        assert data["password"] == settings.STUDENT_DEFAULT_PASSWORD
         u = User.objects.get(student_id="INT001")
         assert u.email == "int001@students.internal"
 
@@ -154,6 +158,10 @@ class TestInternalStudentCreate:
         # Second call with the same user_id — must succeed idempotently.
         r2 = _post(f"{BASE}/students/", {"user_id": user_id, "student_id": "IDEM001", "institution_id": institution_id})
         assert r2.status_code == 201
+        # The idempotent-replay branch is a separate code path from the
+        # first-time-create branch — it must also report the real password,
+        # not silently drop the field on retry.
+        assert r2.json()["data"]["password"] == settings.STUDENT_DEFAULT_PASSWORD
         # Still only one account in the DB.
         assert User.objects.filter(student_id="IDEM001").count() == 1
 

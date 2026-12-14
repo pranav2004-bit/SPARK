@@ -125,9 +125,14 @@ export function StudentTable({
     if (!resetStudent) return;
     setActionLoading("reset");
     try {
-      await api.post(`/auth/student/${resetStudent.student_id}/reset-password/`);
+      const res = await api.post<ApiSuccess<{ password: string }>>(
+        `/auth/student/${resetStudent.student_id}/reset-password/`
+      );
+      const newPassword = res.data.data?.password;
       toastSuccess(
-        `Password reset to ANITS@123 for ${resetStudent.student_id}.`
+        newPassword
+          ? `Password reset to ${newPassword} for ${resetStudent.student_id}.`
+          : `Password reset for ${resetStudent.student_id}.`
       );
       setResetStudent(null);
     } catch (err) {
@@ -517,7 +522,7 @@ export function StudentTable({
         onClose={() => setResetStudent(null)}
         onConfirm={handleResetPassword}
         title="Reset Password"
-        message={`Reset password for ${resetStudent?.student_id} (${resetStudent?.fullname})? Their password will be set to ANITS@123.`}
+        message={`Reset password for ${resetStudent?.student_id} (${resetStudent?.fullname})? Their password will be set to the platform default.`}
         confirmLabel="Reset password"
         confirmVariant="primary"
         loading={actionLoading === "reset"}

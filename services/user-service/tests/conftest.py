@@ -121,8 +121,17 @@ def mock_auth_client():
       - Tests that specifically need to verify auth_client behaviour can
         override individual functions via unittest.mock.patch in their own
         scope (the autouse patch is the outermost layer).
+
+    create_student_auth is given an explicit return_value matching its real
+    contract (Optional[str] - the default password assigned by auth-service).
+    Leaving it as a bare patch() makes every call return a fresh MagicMock,
+    which then flows into StudentCreateSerializer.create() and the response
+    payload; DRF's JSONEncoder duck-types any object with a .tolist attribute
+    as array-like, and a MagicMock's auto-generated attributes make that
+    recurse indefinitely, exhausting memory. A plain string return_value
+    avoids that and matches what tests actually need to assert against.
     """
-    with patch("core.auth_client.create_student_auth"), \
+    with patch("core.auth_client.create_student_auth", return_value="Test@Default123"), \
          patch("core.auth_client.delete_student_auth"), \
          patch("core.auth_client.set_student_active"), \
          patch("core.auth_client.delete_student_auth_by_user_id"):

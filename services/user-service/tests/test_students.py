@@ -155,6 +155,11 @@ class TestStudentListCreateIT:
         }, format="json")
         assert resp.status_code == 201
         assert resp.json()["data"]["student_id"] == "STU998"
+        # The create response must surface the real password auth-service
+        # assigned (mocked in conftest.mock_auth_client as "Test@Default123"),
+        # so the frontend never has to show a hardcoded value that can
+        # silently drift out of sync with auth-service's own default.
+        assert resp.json()["data"]["password"] == "Test@Default123"
 
     def test_create_student_uppercase_normalization(self, it_client, batch):
         resp = it_client.post("/api/users/students/", {
@@ -345,6 +350,10 @@ class TestBulkStudentImportIT:
         data = resp.json()["data"]
         assert data["created"] == 2
         assert data["rejected"] == 0
+        # The bulk-create response must surface the real default password
+        # used for the batch, captured from the first successful
+        # create_student_auth() call, instead of a hardcoded value.
+        assert data["default_password"] == "Test@Default123"
 
     def test_bulk_import_max_limit(self, it_client, batch):
         ids = [f"S{i:04d}" for i in range(1001)]
@@ -367,6 +376,26 @@ class TestBulkStudentImportIT:
         data = resp.json()["data"]
         assert data["created"] == 1
         assert data["rejected"] == 1
+
+    def test_bulk_import_all_rejected_default_password_is_none(self, it_client, batch, student):
+        """
+        Edge case: every row is a duplicate, so create_student_auth() is
+        never called and no password is ever assigned. default_password
+        must be None (not a stale/leftover value from an earlier row), so
+        the frontend's "created > 0 and default_password" guard correctly
+        hides the password line instead of showing a misleading blank.
+        """
+        resp = it_client.post("/api/users/students/import/", {
+            "student_ids": ["STU001"],
+            "department": "CSE",
+            "section": "A",
+            "batch_id": str(batch.pk),
+        }, format="json")
+        assert resp.status_code == 200
+        data = resp.json()["data"]
+        assert data["created"] == 0
+        assert data["rejected"] == 1
+        assert data["default_password"] is None
 
     def test_bulk_import_within_file_duplicates(self, it_client, batch):
         resp = it_client.post("/api/users/students/import/", {

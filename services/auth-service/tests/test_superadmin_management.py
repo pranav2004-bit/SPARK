@@ -185,7 +185,11 @@ def test_create_super_admin_email_lowercased(it_user):
 def test_create_super_admin_default_password_allows_login(it_user):
     """Super admin created with default password can immediately log in."""
     token = _login_token("it@test.com", "It@pass123", "it")
-    _post(token, f"{BASE}/super-admins/", {"email": "logincheck@test.com"})
+    create_resp = _post(token, f"{BASE}/super-admins/", {"email": "logincheck@test.com"})
+    # The create response must surface the real default password so the
+    # frontend never has to show a hardcoded value that can silently drift
+    # out of sync with the live SUPERADMIN_DEFAULT_PASSWORD setting.
+    assert create_resp.json()["data"]["password"] == settings.SUPERADMIN_DEFAULT_PASSWORD
 
     resp = _post_unauthed(
         f"{BASE}/login/",
@@ -393,6 +397,7 @@ def test_reset_super_admin_to_default_password_as_it(it_user):
 
     resp = _post(token, f"{BASE}/super-admins/{sa.id}/reset-default-password/", {})
     assert resp.status_code == 200
+    assert resp.json()["data"]["password"] == settings.SUPERADMIN_DEFAULT_PASSWORD
     sa.refresh_from_db()
     assert sa.check_password(settings.SUPERADMIN_DEFAULT_PASSWORD)
     assert sa.force_password_change is True

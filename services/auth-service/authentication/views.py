@@ -204,7 +204,10 @@ class StudentPasswordResetView(APIView):
             "Student %s password reset to default by it_user=%s from IP=%s",
             user.student_id, request.user.email, _get_client_ip(request),
         )
-        return success_response(message="Password reset to default successfully")
+        return success_response(
+            data={"password": settings.STUDENT_DEFAULT_PASSWORD},
+            message="Password reset to default successfully",
+        )
 
 
 class AdminPasswordResetView(APIView):
@@ -470,7 +473,7 @@ class AdminListCreateView(APIView):
             admin.email, request.user.role, request.user.email, institution_id, _get_client_ip(request),
         )
         return success_response(
-            data=AdminSerializer(admin).data,
+            data={**AdminSerializer(admin).data, "password": settings.ADMIN_DEFAULT_PASSWORD},
             message="Admin account created successfully.",
             status_code=201,
         )
@@ -541,9 +544,10 @@ class AdminDetailView(APIView):
 
 
 class AdminResetDefaultPasswordView(APIView):
-    """Reset an admin's password back to the default (spark@123). IT-exclusive
-    (2026-08-19, phase 2) — a write-only action with no read equivalent, so
-    Super Admin loses it outright rather than keeping a read-only remnant."""
+    """Reset an admin's password back to the live ADMIN_DEFAULT_PASSWORD setting.
+    IT-exclusive (2026-08-19, phase 2) — a write-only action with no read
+    equivalent, so Super Admin loses it outright rather than keeping a
+    read-only remnant."""
     permission_classes = [IsITUser]
 
     def post(self, request, pk):
@@ -560,7 +564,10 @@ class AdminResetDefaultPasswordView(APIView):
             "Admin %s password reset to default by %s=%s IP=%s",
             admin.email, request.user.role, request.user.email, _get_client_ip(request),
         )
-        return success_response(message="Password reset to default successfully.")
+        return success_response(
+            data={"password": settings.ADMIN_DEFAULT_PASSWORD},
+            message="Password reset to default successfully.",
+        )
 
 
 MAX_BULK_IMPORT = 1000
@@ -667,6 +674,10 @@ def _bulk_create_accounts(request, role, default_password):
             "created": created_count,
             "rejected": rejected_count,
             "results": results,
+            # Single shared value for the whole batch (every created row got the
+            # same default_password argument) — reported once here rather than
+            # per-row, since it's identical for all of them.
+            "default_password": default_password,
         },
         message=f"Import complete: {created_count} created, {rejected_count} rejected.",
     )
@@ -768,7 +779,7 @@ class SuperAdminListCreateView(APIView):
             super_admin.email, request.user.email, institution_id, _get_client_ip(request),
         )
         return success_response(
-            data=AdminSerializer(super_admin).data,
+            data={**AdminSerializer(super_admin).data, "password": settings.SUPERADMIN_DEFAULT_PASSWORD},
             message="Super admin account created successfully.",
             status_code=201,
         )
@@ -851,7 +862,10 @@ class SuperAdminResetDefaultPasswordView(APIView):
             "Super admin %s password reset to default by it=%s IP=%s",
             super_admin.email, request.user.email, _get_client_ip(request),
         )
-        return success_response(message="Password reset to default successfully.")
+        return success_response(
+            data={"password": settings.SUPERADMIN_DEFAULT_PASSWORD},
+            message="Password reset to default successfully.",
+        )
 
 
 class SuperAdminBulkCreateView(APIView):
@@ -1016,7 +1030,14 @@ class InternalStudentCreateView(APIView):
                     student_id, user_id,
                 )
                 return success_response(
-                    data={"id": str(existing_by_pk.id), "student_id": existing_by_pk.student_id},
+                    data={
+                        "id": str(existing_by_pk.id),
+                        "student_id": existing_by_pk.student_id,
+                        # Replay of an earlier successful create — the password set
+                        # at that time was always the current STUDENT_DEFAULT_PASSWORD,
+                        # which hasn't been re-hashed since, so it's still accurate here.
+                        "password": settings.STUDENT_DEFAULT_PASSWORD,
+                    },
                     message="Auth account created.",
                     status_code=201,
                 )
@@ -1061,7 +1082,11 @@ class InternalStudentCreateView(APIView):
 
         logger.info("Auth account created for student_id=%s by internal service", student_id)
         return success_response(
-            data={"id": str(user.id), "student_id": user.student_id},
+            data={
+                "id": str(user.id),
+                "student_id": user.student_id,
+                "password": settings.STUDENT_DEFAULT_PASSWORD,
+            },
             message="Auth account created.",
             status_code=201,
         )

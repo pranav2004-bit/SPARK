@@ -455,3 +455,77 @@ they can keep working for a long time on the old dependency's leftovers
 before anyone notices, right up until that dependency is actually deleted.
 
 ---
+
+## BUG-013 -- Students Locked Out: Default Password Silently Drifted In Production .env
+
+**Symptoms:** Students reported "invalid login credentials." Resetting the
+password fixed it for some students but not others -- IT's documented
+default password (`ANITS@123`) sometimes worked after a reset, sometimes
+didn't, with no obvious pattern.
+
+**Root Cause:** `services/auth-service/.env` on the VPS had
+`STUDENT_DEFAULT_PASSWORD`, `ADMIN_DEFAULT_PASSWORD`, and
+`SUPERADMIN_DEFAULT_PASSWORD` silently edited away from their documented
+values to unrelated random strings, at some unknown point after initial
+deployment (confirmed via direct `grep` on the live file, not assumed).
+Account creation and password reset both read this setting live at the
+moment they run and bake it into the account via `set_password()` --
+nothing re-touches a password after it's set. So:
+  - Any account created/reset *before* the drift kept the correct password.
+  - Any account created/reset *during* the drift window got the wrong
+    (random) string baked in as its real password -- and resetting it again
+    (while the `.env` was still broken) just reapplied the same wrong value,
+    which is why some resets "didn't work."
+  - The frontend compounded this: `StudentTable.tsx`,
+    `it/admins/page.tsx`, `it/super-admins/page.tsx`, and
+    `BulkAccountImportModal.tsx` all showed a **hardcoded** string
+    (`ANITS@123` / `spark@123`) in the UI regardless of what the backend
+    actually set -- so even IT staff had no way to see that the live value
+    had drifted, short of reading the `.env` file directly.
+
+Scanning every account against its *actual* current password (not the
+`.env`) found only 3 of 3,820 students, 0 of 8 admins, and 0 of 2
+super-admins affected -- the drift window was narrow and recent, not
+long-standing.
+
+**Short-Term Fix:**
+1. Restored the three `*_DEFAULT_PASSWORD` values in the VPS `.env` to
+   their documented values and force-recreated `auth-service`.
+2. Added `authentication/management/commands/remediate_default_passwords.py`
+   (auth-service) -- scans every account of a given role, compares its
+   actual password against the known-wrong value (passed via an
+   interactive `getpass` prompt, never hardcoded -- see the command's own
+   docstring for why) and the live correct setting, and on `--execute`
+   resets any match to the correct value, forces `force_password_change`,
+   and bumps `token_version` to invalidate any existing session. Used to
+   fix the 3 affected student accounts; 0 admin/super-admin accounts
+   needed it.
+
+**Permanent Fix (this change):** Closed the actual gap that let the drift
+go unnoticed for however long it was live -- the backend now returns the
+real password it just set on every create/reset response instead of the
+caller having to assume it:
+  - auth-service: `StudentPasswordResetView`, `InternalStudentCreateView`
+    (both the normal-create and idempotent-replay paths), `AdminListCreateView`,
+    `AdminResetDefaultPasswordView`, `SuperAdminListCreateView`,
+    `SuperAdminResetDefaultPasswordView`, and the shared
+    `_bulk_create_accounts()` helper all now include the real password
+    (read live from `settings.*_DEFAULT_PASSWORD`) in their response data.
+  - user-service: `core/auth_client.create_student_auth()` now returns the
+    password auth-service assigned instead of discarding it, threaded
+    through `StudentCreateSerializer` and both the single- and
+    bulk-create student views up to the API response.
+  - frontend: `StudentTable.tsx`, `it/admins/page.tsx`,
+    `it/super-admins/page.tsx`, and `BulkAccountImportModal.tsx` now
+    display whatever password the API actually returned (with a generic
+    fallback message if it's ever missing), and pre-action confirmation
+    text no longer names a specific value that could go stale.
+
+**Rule:** Never hardcode a secret's *value* in a UI or a response the
+caller discards "because we already know what it is" -- a setting that
+can be changed independently of the code that assumes it will always
+produce silent, hard-to-diagnose drift exactly like this. If a value is
+read from live config, the response should carry that same live value,
+not a copy baked in elsewhere at a different point in time.
+
+---
