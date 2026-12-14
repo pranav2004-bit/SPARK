@@ -1010,3 +1010,65 @@ by the user's own choice, to be done after all other gaps are closed):**
 - A second, separate server for true machine-level independence.
 - Restricting the firewall to a specific IP — deliberately rejected (see
   above), not merely deferred.
+
+## 20. Parallel Assignment Gaps (assessment-service) — Overlap-Aware Locking + Single-Active-Session Guard
+
+- [x] Fixed a real bug reported live by the user: assigning the same
+  question paper to multiple independent, non-overlapping groups within
+  one batch (e.g. different departments or sections) was being rejected.
+  Root cause: the duplicate-assignment check only compared
+  `(paper, batch_id, institution_id, status)` and ignored
+  `department_sections` entirely — a stale check whose own code comment
+  ("same batch twice has no legitimate use case") predated the
+  `department_sections` feature that made it false. Fixed by adding
+  `department_sections_to_scope()` / `scopes_overlap()` helpers
+  (`allocation.py`) as the single source of truth for department/section
+  matching, and rewriting the check to only block on genuine scope
+  overlap.
+- [x] Closed a related TOCTOU race: the old check was a plain `.exists()`
+  query with no DB-level lock, so two concurrent create requests for
+  overlapping scopes of the same paper+batch could both pass the check
+  before either committed. Fixed with a per-paper `select_for_update()`
+  lock on the `QuestionPaper` row (scoped to that one paper, not
+  table-wide) held for the duration of the overlap check + assignment
+  creation.
+- [x] Moved the roster fetch (an HTTP call to user-service) outside the
+  DB transaction — it was previously made inside
+  `transaction.atomic()`, holding the new row lock open across a network
+  round trip. `snapshot_roster_and_allocate()` now accepts an optional
+  pre-fetched `roster` param.
+- [x] Added a single-active-session guard on the student side — a
+  student could previously start a session on a second LIVE assignment
+  while already `IN_PROGRESS` on another. Policy decision (user): admin
+  side stays fully permissive at creation (no overlap block across
+  different papers) — the block is student-side only, at session start,
+  returning 409 naming the other paper already in progress. Resuming the
+  same exam, or starting a new one after the prior was submitted or
+  auto-submitted, are unaffected.
+- [x] 14 new tests (9 overlap-guard: disjoint/overlapping
+  departments/sections, case-insensitivity, cross-batch never blocked,
+  retake allowed after CLOSE, different-papers-same-scope allowed; 5
+  single-active-session: blocked while in-progress, resuming self
+  unaffected, allowed after submit/auto-submit, guard is per-student).
+  12 existing tests updated for the roster-fetch refactor (now mocked
+  separately from `snapshot_roster_and_allocate`). Full assessment-service
+  suite green.
+- [x] Deliberately did not add a threaded concurrency test for the new
+  paper-lock race — the test DB (SQLite) ignores `select_for_update()`
+  entirely (single database-wide write lock only), so such a test would
+  validate SQLite's locking, not Postgres's (the real production engine).
+  Matches this project's own existing precedent in `test_concurrency.py`,
+  where a similar SQLite-only test was previously removed for the same
+  reason.
+
+**Verification required before considering this fully done (pending,
+to be done after merge and deploy):**
+1. Push `fix/parallel-assignment-gaps`, open PR, merge to `main`.
+2. Pull on the VPS and rebuild/restart the `assessment-service`
+   container so it runs the new code.
+3. Smoke-test: assign the same paper to two disjoint department/section
+   scopes within one batch (should now succeed), confirm an overlapping
+   scope is still correctly blocked, and confirm a student with one
+   `IN_PROGRESS` exam is blocked (409) from starting a second.
+
+Started/closed 2026-12-14.
