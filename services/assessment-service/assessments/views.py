@@ -45,7 +45,7 @@ from .serializers import (
 )
 from .validators import get_content_type_blocker, get_assignment_readiness_blockers
 from .shuffling import shuffle_questions_within_sections, shuffle_options
-from .allocation import snapshot_roster_and_allocate
+from .allocation import snapshot_roster_and_allocate, department_sections_to_scope, scopes_overlap
 from .scoring import finalize_sessions
 from .tasks import delete_s3_images_task
 from .enforcement import session_is_writable, strip_client_timestamps
@@ -1074,33 +1074,78 @@ class AdminAssignmentListCreateView(APIView):
                 status_code=400,
             )
 
-        # Same paper -> many different batches is normal usage (e.g. one
-        # mock test rolled out batch by batch). Same paper -> the SAME batch
-        # twice has no legitimate use case — it just double-allocates the
-        # same students into two independently-tracked exam attempts. Only
-        # blocked while an assignment is still SCHEDULED/LIVE — a CLOSED one
-        # doesn't count, so re-assigning the same paper to the same batch
-        # later (e.g. a retake, next term) is still allowed.
-        batch_id = request.data.get("batch_id")
-        if batch_id and BatchAssignment.objects.filter(
-            paper=paper, batch_id=batch_id, institution_id=institution_id,
-            status__in=[ASSIGNMENT_STATUS_SCHEDULED, ASSIGNMENT_STATUS_LIVE],
-        ).exists():
-            return error_response(
-                "This paper is already assigned to this batch and hasn't been closed yet.",
-                status_code=400,
-            )
-
         s = BatchAssignmentSerializer(data=request.data)
         if not s.is_valid():
             return error_response("Validation failed", errors=s.errors, status_code=400)
 
+        batch_id = s.validated_data.get("batch_id")
+        new_scope = department_sections_to_scope(s.validated_data.get("department_sections") or [])
+
+        # Roster is fetched BEFORE the DB transaction below opens, deliberately
+        # (2026-12-14, production-readiness audit) — this is a cross-service
+        # HTTP call, and the transaction that follows takes a row lock for the
+        # overlap check just below. Holding a Postgres lock open across a
+        # network round trip is exactly the kind of thing that turns into
+        # connection-pool pressure under real concurrent admin usage (several
+        # assignments created back-to-back, or by different admins at once) —
+        # fetching first keeps the locked section to pure, fast DB work.
         auth_header = request.META.get("HTTP_AUTHORIZATION", "")
         try:
+            roster = fetch_batch_roster(str(batch_id), auth_header)
+        except RuntimeError as exc:
+            return error_response(f"Could not create assignment: {exc}", status_code=502)
+
+        try:
             with transaction.atomic():
+                # Serializes concurrent "assign this paper somewhere" requests
+                # for the SAME paper (2026-12-14, production-readiness audit,
+                # Gap 1/2) — closes the check-then-act race the old plain
+                # `.exists()` check had: two near-simultaneous creates for the
+                # same paper+batch could both pass the check before either
+                # committed. Locking the paper row (already fetched above;
+                # re-selected here to actually take the lock) means the second
+                # request's transaction blocks until the first commits, so its
+                # overlap check below always sees the first one's result.
+                # Scoped to one paper, not the whole table — assignments for
+                # *different* papers never contend with each other.
+                QuestionPaper.objects.select_for_update().get(pk=paper.pk)
+
+                # Same paper -> many different batches is normal usage (e.g.
+                # one mock test rolled out batch by batch). Same paper -> the
+                # SAME batch is fine too, AS LONG AS the two assignments'
+                # department_sections scopes don't actually overlap (e.g. one
+                # targets CSE, the other ECE, same batch) — they'd never
+                # double-allocate the same student, so there's no reason to
+                # block two independently-tracked, independently-timed
+                # assignments running in parallel. Only an actual overlap in
+                # *who would be allocated* is blocked (2026-12-14, replaces
+                # the old blanket same-paper+same-batch block, which blocked
+                # this even when the scopes were fully disjoint — a confirmed
+                # bug relative to the department_sections feature itself).
+                # Only live assignments count — a CLOSED one doesn't, so
+                # re-assigning the same paper+scope later (a retake, next
+                # term) is still allowed.
+                if batch_id:
+                    conflict = None
+                    existing_qs = BatchAssignment.objects.select_for_update().filter(
+                        paper=paper, batch_id=batch_id, institution_id=institution_id,
+                        status__in=[ASSIGNMENT_STATUS_SCHEDULED, ASSIGNMENT_STATUS_LIVE],
+                    )
+                    for existing in existing_qs:
+                        existing_scope = department_sections_to_scope(existing.department_sections)
+                        if scopes_overlap(new_scope, existing_scope):
+                            conflict = existing
+                            break
+                    if conflict is not None:
+                        return error_response(
+                            "This paper already has an overlapping assignment for this batch/"
+                            "department/section that hasn't been closed yet.",
+                            status_code=400,
+                        )
+
                 assignment = s.save(institution_id=institution_id, created_by=request.user.id)
                 try:
-                    snapshot_roster_and_allocate(assignment, auth_header)
+                    snapshot_roster_and_allocate(assignment, roster=roster)
                 except RuntimeError as exc:
                     # Roll back the whole transaction — the assignment itself
                     # must not exist if its roster snapshot failed, per Task
@@ -1814,6 +1859,27 @@ class StudentAssignmentStartSessionView(APIView):
             # session. This student becomes EXPIRED_UNSTARTED territory
             # (Phase 7/8 results), not an IN_PROGRESS session with 0 time left.
             return error_response("This assessment has expired.", status_code=403)
+
+        # One live exam at a time, per student (2026-12-14, production-
+        # readiness audit, Gap 3 — explicit user decision: admins may
+        # freely schedule overlapping assignments for different purposes,
+        # but a student must not be able to attempt two at once). Checked
+        # here, at session START, not at assignment creation — creation
+        # stays permissive by design; this is the one place that actually
+        # stops a student from having two exams open simultaneously.
+        # Excludes `assignment` itself since the resume path above already
+        # handles re-entering this exact exam. Only SESSION_STATUS_IN_PROGRESS
+        # counts as "busy" — a student who already SUBMITTED/AUTO_SUBMITTED
+        # or never started a different exam is free to start this one.
+        other_in_progress = AssessmentSession.objects.filter(
+            student_id=request.user.id, status=SESSION_STATUS_IN_PROGRESS,
+        ).exclude(assignment=assignment).select_related("assignment__paper").first()
+        if other_in_progress is not None:
+            return error_response(
+                f"You already have \"{other_in_progress.assignment.paper.title}\" in progress. "
+                "Submit or finish that one before starting another assessment.",
+                status_code=409,
+            )
 
         ends_at = min(
             timezone.now() + timedelta(minutes=assignment.exam_duration_minutes),

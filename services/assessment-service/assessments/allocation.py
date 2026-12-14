@@ -23,16 +23,85 @@ from .models import StudentSetAllocation, distribute_set_for_student
 logger = logging.getLogger(__name__)
 
 
-def snapshot_roster_and_allocate(assignment, auth_header: str) -> int:
+def department_sections_to_scope(department_sections) -> dict | None:
+    """Normalize a BatchAssignment.department_sections list into the shape
+    both the roster-matching logic below AND the admin-side overlap check
+    (views.py's AdminAssignmentListCreateView.post) need to share — this is
+    the single source of truth for what a `department_sections` value
+    actually *means*, so the two call sites can never silently drift apart.
+
+    Returns None for "whole batch, no narrowing" (an empty/falsy input) —
+    kept distinct from `{}` (which would wrongly mean "narrowed to zero
+    departments"). Otherwise returns {department_lower: {section_lower,...}
+    | None}, where None for a given department means "every section in
+    that department" (an empty `sections` list on that entry). A
+    department named twice (e.g. once whole, once narrowed) resolves to
+    the whole-department (None) entry, since that's clearly the broader
+    intent. department/section are both free-text on Student (user-
+    service) — matched case-insensitively throughout, same convention as
+    the admin results table's existing department filter (department__iexact).
     """
-    Fetch the batch roster from user-service and create StudentSetAllocation
-    rows for every student not already allocated under this assignment.
+    if not department_sections:
+        return None
+    wanted: dict = {}
+    for entry in department_sections:
+        dept = (entry.get("department") or "").strip().lower()
+        if not dept:
+            continue
+        entry_sections = entry.get("sections") or []
+        sections = {s.strip().lower() for s in entry_sections if s.strip()} or None
+        if dept in wanted and wanted[dept] is None:
+            continue
+        wanted[dept] = sections
+    return wanted
+
+
+def scopes_overlap(scope_a: dict | None, scope_b: dict | None) -> bool:
+    """True if two department_sections scopes (as returned by
+    department_sections_to_scope) could ever match the same student.
+
+    None (whole batch) overlaps with anything, including another None —
+    two unscoped assignments to the same batch always collide. Otherwise
+    two scopes overlap only if they share a department AND, within that
+    department, either side is unscoped (None = whole department) or
+    their section sets actually intersect. Used by the admin-side
+    duplicate/overlap guard (views.py) to allow genuinely independent
+    department/section carve-outs of the same batch to run in parallel,
+    while still blocking anything that would double-allocate a student.
+    """
+    if scope_a is None or scope_b is None:
+        return True
+    for dept, sections_a in scope_a.items():
+        if dept not in scope_b:
+            continue
+        sections_b = scope_b[dept]
+        if sections_a is None or sections_b is None:
+            return True
+        if sections_a & sections_b:
+            return True
+    return False
+
+
+def snapshot_roster_and_allocate(assignment, auth_header: str = "", roster: list | None = None) -> int:
+    """
+    Fetch the batch roster from user-service (unless `roster` is already
+    supplied — see below) and create StudentSetAllocation rows for every
+    student not already allocated under this assignment.
 
     Raises RuntimeError if the roster fetch fails, or if the assignment's
     paper has no sets to distribute across — callers (Task 3.2's admin
     endpoints) must treat either as a hard failure: no partial allocation
     state is ever written before this point, since the roster is fetched in
     full before any row is created.
+
+    `roster`: pass a pre-fetched roster (list of student dicts, same shape
+    fetch_batch_roster returns) to skip the network call here entirely.
+    AdminAssignmentListCreateView.post() does this deliberately — it fetches
+    the roster *before* opening its DB transaction, so the transaction
+    (which also takes a row lock for the overlap check) never sits open
+    across a cross-service HTTP call. The resync endpoint still passes
+    nothing and lets this function fetch fresh, since it has no such lock
+    to protect.
 
     Returns the number of NEW allocations created (0 is valid — e.g. a
     0-student batch, or a resync where nobody new was added).
@@ -48,7 +117,7 @@ def snapshot_roster_and_allocate(assignment, auth_header: str) -> int:
             "This paper has no question sets — cannot distribute students to a set."
         )
 
-    students = fetch_batch_roster(str(assignment.batch_id), auth_header)
+    students = roster if roster is not None else fetch_batch_roster(str(assignment.batch_id), auth_header)
 
     existing_ids = set(
         StudentSetAllocation.objects.filter(assignment=assignment)
@@ -59,37 +128,14 @@ def snapshot_roster_and_allocate(assignment, auth_header: str) -> int:
     # section in the batch — narrow the roster only when the admin scoped
     # this assignment to specific department+section combination(s)
     # (originally department-only, 2026-08-15; extended to pair with
-    # section, 2026-11-14, user decision). Each entry's `sections: []`
-    # means "every section in that department" — a department with no
-    # section narrowing at all. department/section are both free-text on
-    # Student (user-service) — department has no fixed enum, section is a
-    # mandatory single A-Z letter — both matched case-insensitively, same
-    # convention as the admin results table's existing department filter
-    # (department__iexact).
-    if assignment.department_sections:
-        # {department_lower: {section_lower, ...} | None} — None means
-        # "every section in this department" (an empty `sections` list on
-        # that entry), distinguished from an empty set (which would
-        # wrongly match nothing).
-        wanted: dict = {}
-        for entry in assignment.department_sections:
-            dept = (entry.get("department") or "").strip().lower()
-            if not dept:
-                continue
-            entry_sections = entry.get("sections") or []
-            sections = {s.strip().lower() for s in entry_sections if s.strip()} or None
-            # A department named twice (e.g. once whole, once narrowed) —
-            # None (whole department) always wins over a narrower set,
-            # since that's clearly the admin's broader intent.
-            if dept in wanted and wanted[dept] is None:
-                continue
-            wanted[dept] = sections
-
+    # section, 2026-11-14, user decision).
+    scope = department_sections_to_scope(assignment.department_sections)
+    if scope is not None:
         def _matches(student: dict) -> bool:
             dept = (student.get("department") or "").strip().lower()
-            if dept not in wanted:
+            if dept not in scope:
                 return False
-            sections = wanted[dept]
+            sections = scope[dept]
             if sections is None:
                 return True
             return (student.get("section") or "").strip().lower() in sections

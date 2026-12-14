@@ -251,16 +251,18 @@ class TestAssignOwnership:
         assert resp.json()["message"] == PAPER_OWNERSHIP_DENIED_MSG
         assert not BatchAssignment.objects.filter(paper=owned_paper_chain["paper"]).exists()
 
+    @patch("assessments.views.fetch_batch_roster", return_value=[])
     @patch("assessments.views.snapshot_roster_and_allocate")
-    def test_creator_can_assign(self, mock_snap, admin_client, owned_paper_chain):
+    def test_creator_can_assign(self, mock_snap, mock_roster, admin_client, owned_paper_chain):
         mock_snap.return_value = 0
         resp = admin_client.post(
             "/api/assessments/admin/assignments/", self._payload(owned_paper_chain["paper"]), format="json",
         )
         assert resp.status_code == 201
 
+    @patch("assessments.views.fetch_batch_roster", return_value=[])
     @patch("assessments.views.snapshot_roster_and_allocate")
-    def test_super_admin_can_assign_despite_not_being_creator(self, mock_snap, super_admin_client, owned_paper_chain):
+    def test_super_admin_can_assign_despite_not_being_creator(self, mock_snap, mock_roster, super_admin_client, owned_paper_chain):
         mock_snap.return_value = 0
         resp = super_admin_client.post(
             "/api/assessments/admin/assignments/", self._payload(owned_paper_chain["paper"]), format="json",

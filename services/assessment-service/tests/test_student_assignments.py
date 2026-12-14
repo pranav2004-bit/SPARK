@@ -208,6 +208,103 @@ class TestStartSession:
         assert resp.status_code == 403
 
 
+# ── Single-active-session guard (2026-12-14, production-readiness audit,
+# Gap 3) — explicit user decision: admins may freely schedule overlapping
+# assignments (different papers) for the same student population; a
+# student must not be able to have two of them IN_PROGRESS at once. The
+# guard lives here, at session start, not at assignment creation.
+# ─────────────────────────────────────────────────────────────────────────
+
+class TestSingleActiveSessionGuard:
+    def _second_paper(self):
+        paper = QuestionPaper.objects.create(
+            institution_id=INSTITUTION_A, title="Second Paper", created_by=ADMIN_USER_ID,
+        )
+        qset = QuestionSet.objects.create(paper=paper, label="Set A", order=1)
+        return paper, qset
+
+    def test_second_start_blocked_while_first_in_progress(self, student_client, paper_with_set):
+        paper_a, qset_a = paper_with_set
+        paper_b, qset_b = self._second_paper()
+        assignment_a = _assignment(paper_a)
+        assignment_b = _assignment(paper_b)
+        _allocate(assignment_a, qset_a)
+        _allocate(assignment_b, qset_b)
+
+        first = student_client.post(f"/api/assessments/student/assignments/{assignment_a.id}/start-session/")
+        assert first.status_code == 201
+
+        second = student_client.post(f"/api/assessments/student/assignments/{assignment_b.id}/start-session/")
+        assert second.status_code == 409
+        assert "already have" in second.json()["message"].lower()
+        assert not AssessmentSession.objects.filter(assignment=assignment_b, student_id=STUDENT_USER_ID).exists()
+
+    def test_resuming_the_in_progress_one_itself_still_works(self, student_client, paper_with_set):
+        # The "other" exclusion must exclude THIS assignment — resuming the
+        # very exam that's in progress is not "another" exam.
+        paper, qset = paper_with_set
+        assignment = _assignment(paper)
+        _allocate(assignment, qset)
+        first = student_client.post(f"/api/assessments/student/assignments/{assignment.id}/start-session/")
+        assert first.status_code == 201
+
+        resumed = student_client.post(f"/api/assessments/student/assignments/{assignment.id}/start-session/")
+        assert resumed.status_code == 200
+        assert resumed.json()["data"]["session_id"] == first.json()["data"]["session_id"]
+
+    def test_second_start_allowed_once_first_is_submitted(self, student_client, paper_with_set):
+        paper_a, qset_a = paper_with_set
+        paper_b, qset_b = self._second_paper()
+        assignment_a = _assignment(paper_a)
+        assignment_b = _assignment(paper_b)
+        _allocate(assignment_a, qset_a)
+        _allocate(assignment_b, qset_b)
+
+        first = student_client.post(f"/api/assessments/student/assignments/{assignment_a.id}/start-session/")
+        assert first.status_code == 201
+        AssessmentSession.objects.filter(pk=first.json()["data"]["session_id"]).update(
+            status=SESSION_STATUS_SUBMITTED,
+        )
+
+        second = student_client.post(f"/api/assessments/student/assignments/{assignment_b.id}/start-session/")
+        assert second.status_code == 201
+
+    def test_second_start_allowed_once_first_is_auto_submitted(self, student_client, paper_with_set):
+        paper_a, qset_a = paper_with_set
+        paper_b, qset_b = self._second_paper()
+        assignment_a = _assignment(paper_a)
+        assignment_b = _assignment(paper_b)
+        _allocate(assignment_a, qset_a)
+        _allocate(assignment_b, qset_b)
+
+        first = student_client.post(f"/api/assessments/student/assignments/{assignment_a.id}/start-session/")
+        assert first.status_code == 201
+        AssessmentSession.objects.filter(pk=first.json()["data"]["session_id"]).update(
+            status=SESSION_STATUS_AUTO_SUBMITTED,
+        )
+
+        second = student_client.post(f"/api/assessments/student/assignments/{assignment_b.id}/start-session/")
+        assert second.status_code == 201
+
+    def test_guard_is_per_student_not_global(self, student_client, paper_with_set):
+        # Another student's in-progress session must never block this
+        # student — the guard filters by student_id, not assignment-wide.
+        paper_a, qset_a = paper_with_set
+        paper_b, qset_b = self._second_paper()
+        assignment_a = _assignment(paper_a)
+        assignment_b = _assignment(paper_b)
+        _allocate(assignment_a, qset_a, student_id=uuid.uuid4())  # a different student
+        _allocate(assignment_a, qset_a)
+        _allocate(assignment_b, qset_b)
+        AssessmentSession.objects.create(
+            assignment=assignment_a, student_id=uuid.uuid4(), set=qset_a,
+            ends_at=timezone.now() + timedelta(hours=1), status=SESSION_STATUS_IN_PROGRESS,
+        )
+
+        resp = student_client.post(f"/api/assessments/student/assignments/{assignment_b.id}/start-session/")
+        assert resp.status_code == 201
+
+
 # ── status/ extended with student_count_completed ──────────────────────────
 
 class TestStatusWithCompletedCount:
